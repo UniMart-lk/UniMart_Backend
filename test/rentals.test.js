@@ -1,7 +1,7 @@
-// Integration tests for GET /api/rentals (UNI-307 rental feed).
-// Runs the real Express app; only prisma.rentalListing.findMany is replaced by an in-memory table that follows
-// Prisma's documented findMany semantics (where / orderBy / take / cursor + skip), so no database is needed.
-// Run: npm test
+// Integration tests for GET /api/rentals (UNI-307 rental feed) and GET /api/rentals/:id (rental details).
+// Runs the real Express app; only prisma.rentalListing.findMany and findFirst are replaced by an in-memory table that
+// follows Prisma's documented semantics (where / orderBy / take / cursor + skip / select), so no database is needed.
+// Run: node --test test/rentals.test.js
 import { test, describe, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { Prisma } from '@prisma/client';
@@ -81,15 +81,60 @@ async function fakeFindMany(args) {
   return result.map((row) => pick(row, args.select));
 }
 
+// Prisma findFirst for this model: the first row matching where (id, status), with select applied, or null
+async function fakeFindFirst(args) {
+  lastQuery = args;
+  if (failWith) throw failWith;
+  const where = args.where || {};
+  const row = rows.find((r) => (where.id === undefined || r.id === where.id) && (where.status === undefined || r.status === where.status));
+  return row ? pick(row, args.select) : null;
+}
+
+// A listing row with every relation the details endpoint reads, plus private columns it must never return
+function detailListing(id, overrides = {}) {
+  const base = listing(id, overrides);
+  return {
+    ...base,
+    providerId: 7,
+    categoryId: 1,
+    createdAt: new Date('2026-11-01T08:00:00.000Z'),
+    updatedAt: new Date('2026-11-10T09:30:00.000Z'),
+    category: { id: 1, name: 'Vehicles', slug: 'vehicles', type: 'RENTAL', description: 'Motorcycles, Bicycles, Cars', isActive: true },
+    provider: {
+      id: 7,
+      userId: 42,
+      providerType: 'STUDENT_PROVIDER',
+      displayName: 'Campus Rides',
+      description: 'Private profile text',
+      verificationStatus: 'VERIFIED',
+      verificationDocUrl: 'https://private.unimart.lk/docs/student-id.pdf',
+      rejectionReason: 'internal admin note',
+      overallRating: new Prisma.Decimal('4.50'),
+      totalReviews: 12,
+      user: { id: 42, email: 'owner@campus.ac.lk', passwordHash: '$2b$10$secret' },
+    },
+    equipmentDetail: null,
+    assets: [
+      { id: 503, rentalListingId: id, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: 'Brake service', createdAt: new Date('2026-11-03T10:00:00.000Z'), bookings: [] },
+      { id: 501, rentalListingId: id, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: new Date('2026-11-01T10:00:00.000Z'), bookings: [] },
+      { id: 502, rentalListingId: id, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: new Date('2026-11-02T10:00:00.000Z'), bookings: [] },
+    ],
+    ...overrides,
+  };
+}
+
 // ---------- server ----------
 let server;
 let baseUrl;
 let originalFindMany;
+let originalFindFirst;
 const originalConsoleError = console.error;
 
 before(async () => {
   originalFindMany = prisma.rentalListing.findMany;
+  originalFindFirst = prisma.rentalListing.findFirst;
   prisma.rentalListing.findMany = fakeFindMany;
+  prisma.rentalListing.findFirst = fakeFindFirst;
   await new Promise((resolve) => {
     server = app.listen(0, resolve);
   });
@@ -98,6 +143,7 @@ before(async () => {
 
 after(async () => {
   prisma.rentalListing.findMany = originalFindMany;
+  prisma.rentalListing.findFirst = originalFindFirst;
   await new Promise((resolve) => server.close(resolve));
   await prisma.$disconnect();
 });
@@ -404,5 +450,191 @@ describe('frontend contract', () => {
   test('responses are gzip-compressed when the client accepts it', async () => {
     const { response } = await get('/api/rentals?limit=20', { 'Accept-Encoding': 'gzip' });
     assert.equal(response.headers.get('content-encoding'), 'gzip');
+  });
+});
+
+// ---------- GET /api/rentals/:id ----------
+describe('GET /api/rentals/:id', () => {
+  const expectedDetail = {
+    id: 12,
+    title: 'Rental 12',
+    description: 'Long description that the feed must not send',
+    condition: 'Good',
+    rentalPrice: 1500,
+    rentalPeriod: 'DAILY',
+    itemType: 'VEHICLE',
+    status: 'ACTIVE',
+    createdAt: '2026-11-01T08:00:00.000Z',
+    updatedAt: '2026-11-10T09:30:00.000Z',
+    primaryImageUrl: 'https://cdn.unimart.lk/r/12-primary.jpg',
+    images: [
+      { id: 122, imageUrl: 'https://cdn.unimart.lk/r/12-primary.jpg', isPrimary: true },
+      { id: 121, imageUrl: 'https://cdn.unimart.lk/r/12-old.jpg', isPrimary: false },
+    ],
+    category: { id: 1, name: 'Vehicles', slug: 'vehicles' },
+    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12 },
+    vehicle: {
+      vehicleType: 'MOTORCYCLE',
+      makeModel: 'Honda Dio',
+      specifications: 'Long specifications that the feed must not send',
+      pickupLocationName: 'Main Gate',
+      latitude: 6.9022,
+      longitude: 79.8612,
+    },
+    equipment: null,
+    assets: [
+      { id: 501, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: '2026-11-01T10:00:00.000Z' },
+      { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: '2026-11-02T10:00:00.000Z' },
+      { id: 503, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: 'Brake service', createdAt: '2026-11-03T10:00:00.000Z' },
+    ],
+  };
+
+  beforeEach(() => {
+    rows = [detailListing(11), detailListing(12), detailListing(13)];
+  });
+
+  test('valid ID returns the complete rental in { status: "success", data }', async () => {
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+    assert.deepEqual(Object.keys(body).sort(), ['data', 'status']);
+    assert.equal(body.status, 'success');
+    assert.deepEqual(body.data, expectedDetail);
+  });
+
+  test('queries one ACTIVE listing by id with findFirst', async () => {
+    await get('/api/rentals/12');
+    assert.deepEqual(lastQuery.where, { id: 12, status: 'ACTIVE' });
+    assert.equal(lastQuery.where.id, 12, 'id passed as a number');
+  });
+
+  test('physical assets: every status, ordered by id, with id, identifier, status, notes and createdAt only', async () => {
+    rows = [detailListing(12, {
+      assets: [
+        { id: 9, rentalListingId: 12, assetIdentifier: 'Bike 09', status: 'RETIRED', notes: null, createdAt: new Date('2026-10-01T00:00:00.000Z') },
+        { id: 4, rentalListingId: 12, assetIdentifier: 'Bike 04', status: 'AVAILABLE', notes: 'New tyres', createdAt: new Date('2026-10-02T00:00:00.000Z') },
+        { id: 6, rentalListingId: 12, assetIdentifier: 'Bike 06', status: 'RENTED', notes: null, createdAt: new Date('2026-10-03T00:00:00.000Z') },
+        { id: 5, rentalListingId: 12, assetIdentifier: 'Bike 05', status: 'MAINTENANCE', notes: 'Chain', createdAt: new Date('2026-10-04T00:00:00.000Z') },
+      ],
+    })];
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data.assets.map((a) => a.id), [4, 5, 6, 9]);
+    assert.deepEqual(body.data.assets.map((a) => a.status), ['AVAILABLE', 'MAINTENANCE', 'RENTED', 'RETIRED']);
+    for (const asset of body.data.assets) {
+      assert.deepEqual(Object.keys(asset).sort(), ['assetIdentifier', 'createdAt', 'id', 'notes', 'status']);
+    }
+    assert.equal(body.data.assets[0].notes, 'New tyres');
+    assert.equal(body.data.assets[3].notes, null);
+    assert.equal(body.data.assets[0].createdAt, '2026-10-02T00:00:00.000Z');
+  });
+
+  test('a rental with no physical assets returns assets: []', async () => {
+    rows = [detailListing(12, { assets: [] })];
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.data.assets, []);
+  });
+
+  test('Decimal values become numbers: coordinates, price and provider rating', async () => {
+    rows = [detailListing(12, {
+      rentalPrice: new Prisma.Decimal('1234.50'),
+      vehicleDetail: { ...listing(12).vehicleDetail, latitude: new Prisma.Decimal('-33.8688000'), longitude: new Prisma.Decimal('151.2093000') },
+    })];
+    const { body } = await get('/api/rentals/12');
+    const { latitude, longitude } = body.data.vehicle;
+    assert.equal(typeof latitude, 'number');
+    assert.equal(typeof longitude, 'number');
+    assert.deepEqual([latitude, longitude], [-33.8688, 151.2093]);
+    assert.equal(body.data.rentalPrice, 1234.5);
+    assert.equal(body.data.provider.overallRating, 4.5);
+  });
+
+  test('uses "vehicle" and "equipment" in the response, never the Prisma relation names', async () => {
+    const { body } = await get('/api/rentals/12');
+    assert.ok('vehicle' in body.data && 'equipment' in body.data);
+    assert.equal(body.data.vehicleDetail, undefined);
+    assert.equal(body.data.equipmentDetail, undefined);
+  });
+
+  test('equipment rental: equipment details returned, vehicle: null', async () => {
+    rows = [detailListing(14, {
+      itemType: 'EQUIPMENT',
+      equipmentDetail: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+    })];
+    const { body } = await get('/api/rentals/14');
+    assert.equal(body.data.vehicle, null);
+    assert.deepEqual(body.data.equipment, { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' });
+  });
+
+  test('images: primary first, then oldest; none -> images [] and primaryImageUrl null', async () => {
+    rows = [detailListing(12), detailListing(15, { images: [] })];
+    assert.deepEqual((await get('/api/rentals/12')).body.data.images.map((i) => i.id), [122, 121]);
+    const { body } = await get('/api/rentals/15');
+    assert.deepEqual(body.data.images, []);
+    assert.equal(body.data.primaryImageUrl, null);
+  });
+
+  test('never exposes provider account data, private provider fields or internal ids', async () => {
+    const { body } = await get('/api/rentals/12');
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
+    assert.equal(lastQuery.select.provider.select.user, undefined, 'user account not even selected');
+  });
+
+  for (const bad of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '%205', '12abc', '2147483648', '99999999999999999999']) {
+    test(`invalid ID "${bad}" -> 400 and the database is not queried`, async () => {
+      const { response, body } = await get(`/api/rentals/${bad}`);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assert.equal(lastQuery, null, 'database not queried');
+    });
+  }
+
+  test('largest 32-bit id is accepted and simply not found', async () => {
+    const { response } = await get('/api/rentals/2147483647');
+    assert.equal(response.status, 404);
+    assert.equal(lastQuery.where.id, 2147483647);
+  });
+
+  test('nonexistent rental -> 404', async () => {
+    const { response, body } = await get('/api/rentals/999');
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+  });
+
+  for (const status of ['INACTIVE', 'DEACTIVATED']) {
+    test(`${status} rental -> 404, the same response as a missing one`, async () => {
+      rows = [detailListing(12, { status })];
+      const { response, body } = await get('/api/rentals/12');
+      assert.equal(response.status, 404);
+      assert.deepEqual(body, { status: 'error', message: 'Rental with ID 12 was not found.' });
+    });
+  }
+
+  test('database unreachable -> 503 without connection details', async () => {
+    console.error = () => {};
+    failWith = new Prisma.PrismaClientInitializationError("Can't reach database server at `gateway01.example.tidbcloud.com:4000`", '5.22.0');
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+    assert.ok(!JSON.stringify(body).includes('tidbcloud'));
+  });
+
+  test('unexpected error -> 500 without leaking details', async () => {
+    console.error = () => {};
+    failWith = new Error('SELECT ... secret table detail');
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while loading the rental' });
+  });
+
+  test('the feed route is unchanged: /api/rentals still returns the page shape', async () => {
+    const { response, body } = await get('/api/rentals?limit=2');
+    assert.equal(response.status, 200);
+    assert.deepEqual(Object.keys(body.data).sort(), ['nextCursor', 'rentals']);
+    assert.deepEqual(ids(body), [13, 12]);
   });
 });

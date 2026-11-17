@@ -3,6 +3,8 @@ import rentalService from '../services/rental.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
+// RentalListing.id is a 32-bit Int; larger values cannot exist and would make Prisma throw a validation error
+const MAX_RENTAL_ID = 2147483647;
 
 class RentalController {
   /**
@@ -47,6 +49,53 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while loading rentals',
+      });
+    }
+  }
+
+  /**
+   * Handle a single rental request
+   * GET /api/rentals/:id
+   */
+  async getRentalById(req, res) {
+    try {
+      // Digits only: Number() alone would accept '1e3', '0x1A' or ' 5'
+      const id = /^\d+$/.test(req.params.id) ? Number(req.params.id) : NaN;
+
+      if (!Number.isInteger(id) || id < 1 || id > MAX_RENTAL_ID) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const rental = await rentalService.getRentalById(id);
+
+      // A rental that is not ACTIVE is reported the same way as one that does not exist
+      if (!rental) {
+        return res.status(404).json({
+          status: 'error',
+          message: `Rental with ID ${id} was not found.`,
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: rental,
+      });
+    } catch (error) {
+      console.error('Failed to load rental:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading the rental',
       });
     }
   }

@@ -27,7 +27,75 @@ const rentalFeedSelect = {
   },
 };
 
+// Everything the rental details screen shows, including every physical asset.
+// Provider fields are an explicit public summary: no user account, verification documents or rejection notes.
+const rentalDetailSelect = {
+  id: true,
+  title: true,
+  description: true,
+  condition: true,
+  rentalPrice: true,
+  rentalPeriod: true,
+  itemType: true,
+  status: true,
+  createdAt: true,
+  updatedAt: true,
+  images: {
+    select: { id: true, imageUrl: true, isPrimary: true },
+    // Same order as the feed: primary image first, then the oldest
+    orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+  },
+  category: {
+    select: { id: true, name: true, slug: true },
+  },
+  provider: {
+    select: {
+      id: true,
+      displayName: true,
+      providerType: true,
+      verificationStatus: true,
+      overallRating: true,
+      totalReviews: true,
+    },
+  },
+  vehicleDetail: {
+    select: {
+      vehicleType: true,
+      makeModel: true,
+      specifications: true,
+      pickupLocationName: true,
+      latitude: true,
+      longitude: true,
+    },
+  },
+  equipmentDetail: {
+    select: {
+      equipmentType: true,
+      specifications: true,
+      pickupLocationName: true,
+    },
+  },
+  assets: {
+    select: { id: true, assetIdentifier: true, status: true, notes: true, createdAt: true },
+    orderBy: [{ id: 'asc' }],
+  },
+};
+
 class RentalService {
+  /**
+   * Get one ACTIVE rental listing with its details and physical assets
+   * @param {number} id - positive whole number (validated by the controller)
+   * @returns {Object|null} the rental, or null when it does not exist or is not ACTIVE
+   */
+  async getRentalById(id) {
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id, status: 'ACTIVE' },
+      select: rentalDetailSelect,
+    });
+
+    return listing ? toDetailItem(listing) : null;
+  }
+
   /**
    * Get active rental listings for the feed, newest first
    * @param {Object} options - { limit, cursor }
@@ -70,6 +138,27 @@ function toFeedItem(listing) {
           longitude: Number(vehicleDetail.longitude),
         }
       : null,
+  };
+}
+
+// Flatten a detail result like toFeedItem: vehicleDetail -> vehicle, equipmentDetail -> equipment, Decimals -> numbers
+function toDetailItem(listing) {
+  const { images, vehicleDetail, equipmentDetail, provider, rentalPrice, ...fields } = listing;
+
+  return {
+    ...fields,
+    rentalPrice: Number(rentalPrice),
+    primaryImageUrl: images[0]?.imageUrl ?? null,
+    images,
+    provider: provider ? { ...provider, overallRating: Number(provider.overallRating) } : null,
+    vehicle: vehicleDetail
+      ? {
+          ...vehicleDetail,
+          latitude: Number(vehicleDetail.latitude),
+          longitude: Number(vehicleDetail.longitude),
+        }
+      : null,
+    equipment: equipmentDetail ?? null,
   };
 }
 
