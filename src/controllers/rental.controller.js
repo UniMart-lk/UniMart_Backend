@@ -1,8 +1,28 @@
 import { Prisma } from '@prisma/client';
-import rentalService from '../services/rental.service.js';
+import rentalService, {
+  RentalConflictError,
+  RentalForbiddenError,
+  RentalNotFoundError,
+  RentalValidationError,
+  validateAddAssetsInput,
+  validateCreateRentalInput,
+} from '../services/rental.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
+// RentalListing.id is a 32-bit Int; larger values cannot exist and would make Prisma throw a validation error
+const MAX_RENTAL_ID = 2147483647;
+
+/**
+ * Read a rental id from a route parameter
+ * Digits only: Number() alone would accept '1e3', '0x1A' or ' 5'
+ * @param {string} value - e.g. req.params.id
+ * @returns {number|null} null when the value is not a valid rental id
+ */
+function parseRentalIdParam(value) {
+  const id = /^\d+$/.test(value) ? Number(value) : NaN;
+  return Number.isInteger(id) && id >= 1 && id <= MAX_RENTAL_ID ? id : null;
+}
 
 class RentalController {
   /**
@@ -47,6 +67,167 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while loading rentals',
+      });
+    }
+  }
+
+  /**
+   * Handle a single rental request
+   * GET /api/rentals/:id
+   */
+  async getRentalById(req, res) {
+    try {
+      const id = parseRentalIdParam(req.params.id);
+
+      if (id === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const rental = await rentalService.getRentalById(id);
+
+      // A rental that is not ACTIVE is reported the same way as one that does not exist
+      if (!rental) {
+        return res.status(404).json({
+          status: 'error',
+          message: `Rental with ID ${id} was not found.`,
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: rental,
+      });
+    } catch (error) {
+      console.error('Failed to load rental:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading the rental',
+      });
+    }
+  }
+
+  /**
+   * Handle rental listing creation (listing + vehicle/equipment details + physical assets)
+   * POST /api/rentals (authenticated)
+   */
+  async createRental(req, res) {
+    try {
+      // authenticate attaches the provider profile; only users who have one can list rentals
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to create rental listings.',
+        });
+      }
+
+      const input = validateCreateRentalInput(req.body);
+      const rental = await rentalService.createRental(providerId, input);
+
+      return res.status(201).json({
+        status: 'success',
+        message: 'Rental listing created successfully.',
+        data: rental,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({
+          status: 'error',
+          message: error.message,
+        });
+      }
+
+      console.error('Failed to create rental:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while creating the rental',
+      });
+    }
+  }
+
+  /**
+   * Handle adding physical assets to an existing rental listing owned by the provider
+   * POST /api/rentals/:id/assets (authenticated)
+   */
+  async addRentalAssets(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage rental assets.',
+        });
+      }
+
+      const rentalId = parseRentalIdParam(req.params.id);
+      if (rentalId === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const { assets } = validateAddAssetsInput(req.body);
+      const created = await rentalService.addAssets(providerId, rentalId, assets);
+
+      return res.status(201).json({
+        status: 'success',
+        message: created.length === 1 ? '1 asset added successfully.' : `${created.length} assets added successfully.`,
+        data: { rentalId, assets: created },
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to add rental assets:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while adding rental assets',
       });
     }
   }

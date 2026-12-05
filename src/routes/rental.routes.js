@@ -1,9 +1,15 @@
 import { Router } from 'express';
 import rentalController from '../controllers/rental.controller.js';
+import { authenticate } from '../middlewares/auth.middleware.js';
 
 const router = Router();
 
 // Public routes
 router.get('/', (req, res) => rentalController.getRentalFeed(req, res));
+router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
+
+// Authenticated routes
+router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
+router.post('/:id/assets', authenticate, (req, res) => rentalController.addRentalAssets(req, res));
 
 export default router;

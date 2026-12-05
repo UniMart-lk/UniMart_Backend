@@ -1,9 +1,13 @@
-// Integration tests for GET /api/rentals (UNI-307 rental feed).
-// Runs the real Express app; only prisma.rentalListing.findMany is replaced by an in-memory table that follows
-// Prisma's documented findMany semantics (where / orderBy / take / cursor + skip), so no database is needed.
-// Run: npm test
+// Integration tests for GET /api/rentals (UNI-307 rental feed), GET /api/rentals/:id (rental details) and
+// POST /api/rentals (create a listing with its physical assets) and POST /api/rentals/:id/assets (add assets to a listing).
+// Runs the real Express app; the Prisma calls these routes make (rentalListing.findMany / findFirst, user.findUnique
+// for authentication, and $transaction for creation and adding assets) are replaced by in-memory stand-ins that follow Prisma's
+// documented semantics, so no database is needed and nothing is written anywhere.
+// Run: node --test test/rentals.test.js
+import './support/offline-database.js'; // must stay first: keeps Prisma away from the shared database
 import { test, describe, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import jwt from 'jsonwebtoken';
 import { Prisma } from '@prisma/client';
 import app from '../src/app.js';
 import prisma from '../src/config/prisma.js';
@@ -81,15 +85,206 @@ async function fakeFindMany(args) {
   return result.map((row) => pick(row, args.select));
 }
 
+// Prisma findFirst for this model: the first row matching where (id, status), with select applied, or null
+async function fakeFindFirst(args) {
+  lastQuery = args;
+  if (failWith) throw failWith;
+  const where = args.where || {};
+  const row = rows.find((r) => (where.id === undefined || r.id === where.id) && (where.status === undefined || r.status === where.status));
+  return row ? pick(row, args.select) : null;
+}
+
+// A listing row with every relation the details endpoint reads, plus private columns it must never return
+function detailListing(id, overrides = {}) {
+  const base = listing(id, overrides);
+  return {
+    ...base,
+    providerId: 7,
+    categoryId: 1,
+    createdAt: new Date('2026-11-01T08:00:00.000Z'),
+    updatedAt: new Date('2026-11-10T09:30:00.000Z'),
+    category: { id: 1, name: 'Vehicles', slug: 'vehicles', type: 'RENTAL', description: 'Motorcycles, Bicycles, Cars', isActive: true },
+    provider: {
+      id: 7,
+      userId: 42,
+      providerType: 'STUDENT_PROVIDER',
+      displayName: 'Campus Rides',
+      description: 'Private profile text',
+      verificationStatus: 'VERIFIED',
+      verificationDocUrl: 'https://private.unimart.lk/docs/student-id.pdf',
+      rejectionReason: 'internal admin note',
+      overallRating: new Prisma.Decimal('4.50'),
+      totalReviews: 12,
+      user: { id: 42, email: 'owner@campus.ac.lk', passwordHash: '$2b$10$secret' },
+    },
+    equipmentDetail: null,
+    assets: [
+      { id: 503, rentalListingId: id, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: 'Brake service', createdAt: new Date('2026-11-03T10:00:00.000Z'), bookings: [] },
+      { id: 501, rentalListingId: id, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: new Date('2026-11-01T10:00:00.000Z'), bookings: [] },
+      { id: 502, rentalListingId: id, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: new Date('2026-11-02T10:00:00.000Z'), bookings: [] },
+    ],
+    ...overrides,
+  };
+}
+
+// ---------- in-memory users, categories and providers (for POST /api/rentals) ----------
+// Provider 7 carries private columns that must never appear in a response
+const providers = {
+  7: {
+    id: 7,
+    userId: 1,
+    providerType: 'STUDENT_PROVIDER',
+    displayName: 'Campus Rides',
+    description: 'Private profile text',
+    verificationStatus: 'PENDING',
+    verificationDocUrl: 'https://private.unimart.lk/docs/student-id.pdf',
+    rejectionReason: 'internal admin note',
+    overallRating: new Prisma.Decimal('0.00'),
+    totalReviews: 0,
+  },
+  // A second provider, who owns none of the test listings (for ownership checks)
+  8: {
+    id: 8,
+    userId: 4,
+    providerType: 'EXTERNAL_PROVIDER',
+    displayName: 'Town Rentals',
+    description: 'Private profile text',
+    verificationStatus: 'VERIFIED',
+    verificationDocUrl: null,
+    rejectionReason: null,
+    overallRating: new Prisma.Decimal('4.00'),
+    totalReviews: 3,
+  },
+};
+const users = {
+  1: { id: 1, email: 'provider@campus.ac.lk', passwordHash: '$2b$10$secret', role: 'PROVIDER', status: 'ACTIVE', userProfile: null, providerProfile: providers[7] },
+  2: { id: 2, email: 'renter@campus.ac.lk', passwordHash: '$2b$10$secret', role: 'USER', status: 'ACTIVE', userProfile: null, providerProfile: null },
+  3: { id: 3, email: 'suspended@campus.ac.lk', passwordHash: '$2b$10$secret', role: 'PROVIDER', status: 'SUSPENDED', userProfile: null, providerProfile: providers[7] },
+  4: { id: 4, email: 'other@town.lk', passwordHash: '$2b$10$secret', role: 'PROVIDER', status: 'ACTIVE', userProfile: null, providerProfile: providers[8] },
+};
+const categories = [
+  { id: 1, name: 'Vehicles', slug: 'vehicles', type: 'RENTAL', isActive: true },
+  { id: 2, name: 'Event & Camping Equipment', slug: 'equipment', type: 'RENTAL', isActive: true },
+  { id: 3, name: 'Books', slug: 'books', type: 'MARKETPLACE', isActive: true },
+  { id: 4, name: 'Old rentals', slug: 'old-rentals', type: 'RENTAL', isActive: false },
+];
+
+// What authenticate looks up: the user with their profiles
+async function fakeUserFindUnique(args) {
+  return users[args.where.id] ?? null;
+}
+
+// ---------- in-memory interactive transaction ----------
+// Like Prisma's $transaction(fn): fn gets a client whose writes only become visible (in `rows`) if fn resolves.
+// If fn throws, everything it wrote is discarded and the error is passed on. The tx client has only the methods
+// the create and add-assets flows should use, so any other call fails the test.
+let transactionCalls = 0;
+let txLog = [];
+let lastCreateData = null;
+let lastCreateManyData = null;
+let failTransactionStartWith = null;
+let failAssetsWith = null;
+let nextListingId = 1000;
+let nextAssetId = 9000;
+const NOW = new Date('2026-12-05T09:00:00.000Z');
+
+async function fakeTransaction(fn) {
+  transactionCalls++;
+  if (failTransactionStartWith) throw failTransactionStartWith;
+  const staged = [...rows];
+  const tx = {
+    category: {
+      async findUnique({ where, select }) {
+        txLog.push('category.findUnique');
+        const category = categories.find((c) => c.id === where.id);
+        return category ? pick(category, select) : null;
+      },
+    },
+    rentalListing: {
+      async create({ data, select }) {
+        txLog.push('rentalListing.create');
+        lastCreateData = data;
+        const vehicle = data.vehicleDetail?.create;
+        const row = {
+          id: nextListingId++,
+          providerId: data.providerId,
+          categoryId: data.categoryId,
+          title: data.title,
+          description: data.description,
+          condition: data.condition,
+          rentalPrice: new Prisma.Decimal(data.rentalPrice),
+          rentalPeriod: data.rentalPeriod ?? 'DAILY',
+          itemType: data.itemType,
+          status: data.status ?? 'ACTIVE', // schema default
+          createdAt: NOW,
+          updatedAt: NOW,
+          images: [],
+          category: categories.find((c) => c.id === data.categoryId),
+          provider: providers[data.providerId],
+          vehicleDetail: vehicle
+            ? { ...vehicle, latitude: new Prisma.Decimal(vehicle.latitude), longitude: new Prisma.Decimal(vehicle.longitude) }
+            : null,
+          equipmentDetail: data.equipmentDetail?.create ?? null,
+          assets: [],
+        };
+        staged.push(row);
+        return pick(row, select);
+      },
+      async findUnique({ where, select }) {
+        txLog.push('rentalListing.findUnique');
+        const row = staged.find((r) => r.id === where.id);
+        return row ? pick(row, select) : null;
+      },
+    },
+    rentalAsset: {
+      async createMany({ data }) {
+        txLog.push('rentalAsset.createMany');
+        lastCreateManyData = data;
+        if (failAssetsWith) throw failAssetsWith;
+        for (const asset of data) {
+          // Copy the listing before changing it, so a rolled-back transaction leaves the stored listing untouched
+          const index = staged.findIndex((r) => r.id === asset.rentalListingId);
+          const row = staged[index];
+          staged[index] = {
+            ...row,
+            assets: [...row.assets, { id: nextAssetId++, status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [], ...asset }],
+          };
+        }
+        return { count: data.length };
+      },
+      // where: rentalListingId and optionally id: { notIn }; orderBy id; select
+      async findMany({ where, select, orderBy }) {
+        txLog.push('rentalAsset.findMany');
+        const row = staged.find((r) => r.id === where.rentalListingId);
+        let list = (row?.assets ?? []).filter((asset) => !where.id?.notIn || !where.id.notIn.includes(asset.id));
+        if (orderBy) list = [...list].sort((a, b) => a.id - b.id);
+        return list.map((asset) => pick(asset, select));
+      },
+    },
+  };
+  const result = await fn(tx); // throws -> staged writes are dropped
+  rows = staged; // commit
+  return result;
+}
+
 // ---------- server ----------
 let server;
 let baseUrl;
 let originalFindMany;
+let originalFindFirst;
+let originalUserFindUnique;
+let originalTransaction;
 const originalConsoleError = console.error;
 
 before(async () => {
   originalFindMany = prisma.rentalListing.findMany;
+  originalFindFirst = prisma.rentalListing.findFirst;
+  originalUserFindUnique = prisma.user.findUnique;
+  originalTransaction = prisma.$transaction;
   prisma.rentalListing.findMany = fakeFindMany;
+  prisma.rentalListing.findFirst = fakeFindFirst;
+  prisma.user.findUnique = fakeUserFindUnique;
+  prisma.$transaction = fakeTransaction;
   await new Promise((resolve) => {
     server = app.listen(0, resolve);
   });
@@ -98,6 +293,9 @@ before(async () => {
 
 after(async () => {
   prisma.rentalListing.findMany = originalFindMany;
+  prisma.rentalListing.findFirst = originalFindFirst;
+  prisma.user.findUnique = originalUserFindUnique;
+  prisma.$transaction = originalTransaction;
   await new Promise((resolve) => server.close(resolve));
   await prisma.$disconnect();
 });
@@ -106,6 +304,14 @@ beforeEach(() => {
   rows = Array.from({ length: 45 }, (_, i) => listing(i + 1));
   lastQuery = null;
   failWith = null;
+  transactionCalls = 0;
+  txLog = [];
+  lastCreateData = null;
+  lastCreateManyData = null;
+  failTransactionStartWith = null;
+  failAssetsWith = null;
+  nextListingId = 1000;
+  nextAssetId = 9000;
   console.error = originalConsoleError;
 });
 
@@ -404,5 +610,943 @@ describe('frontend contract', () => {
   test('responses are gzip-compressed when the client accepts it', async () => {
     const { response } = await get('/api/rentals?limit=20', { 'Accept-Encoding': 'gzip' });
     assert.equal(response.headers.get('content-encoding'), 'gzip');
+  });
+});
+
+// ---------- GET /api/rentals/:id ----------
+describe('GET /api/rentals/:id', () => {
+  const expectedDetail = {
+    id: 12,
+    title: 'Rental 12',
+    description: 'Long description that the feed must not send',
+    condition: 'Good',
+    rentalPrice: 1500,
+    rentalPeriod: 'DAILY',
+    itemType: 'VEHICLE',
+    status: 'ACTIVE',
+    createdAt: '2026-11-01T08:00:00.000Z',
+    updatedAt: '2026-11-10T09:30:00.000Z',
+    primaryImageUrl: 'https://cdn.unimart.lk/r/12-primary.jpg',
+    images: [
+      { id: 122, imageUrl: 'https://cdn.unimart.lk/r/12-primary.jpg', isPrimary: true },
+      { id: 121, imageUrl: 'https://cdn.unimart.lk/r/12-old.jpg', isPrimary: false },
+    ],
+    category: { id: 1, name: 'Vehicles', slug: 'vehicles' },
+    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12 },
+    vehicle: {
+      vehicleType: 'MOTORCYCLE',
+      makeModel: 'Honda Dio',
+      specifications: 'Long specifications that the feed must not send',
+      pickupLocationName: 'Main Gate',
+      latitude: 6.9022,
+      longitude: 79.8612,
+    },
+    equipment: null,
+    assets: [
+      { id: 501, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: '2026-11-01T10:00:00.000Z' },
+      { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: '2026-11-02T10:00:00.000Z' },
+      { id: 503, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: 'Brake service', createdAt: '2026-11-03T10:00:00.000Z' },
+    ],
+  };
+
+  beforeEach(() => {
+    rows = [detailListing(11), detailListing(12), detailListing(13)];
+  });
+
+  test('valid ID returns the complete rental in { status: "success", data }', async () => {
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /application\/json/);
+    assert.deepEqual(Object.keys(body).sort(), ['data', 'status']);
+    assert.equal(body.status, 'success');
+    assert.deepEqual(body.data, expectedDetail);
+  });
+
+  test('queries one ACTIVE listing by id with findFirst', async () => {
+    await get('/api/rentals/12');
+    assert.deepEqual(lastQuery.where, { id: 12, status: 'ACTIVE' });
+    assert.equal(lastQuery.where.id, 12, 'id passed as a number');
+  });
+
+  test('physical assets: every status, ordered by id, with id, identifier, status, notes and createdAt only', async () => {
+    rows = [detailListing(12, {
+      assets: [
+        { id: 9, rentalListingId: 12, assetIdentifier: 'Bike 09', status: 'RETIRED', notes: null, createdAt: new Date('2026-10-01T00:00:00.000Z') },
+        { id: 4, rentalListingId: 12, assetIdentifier: 'Bike 04', status: 'AVAILABLE', notes: 'New tyres', createdAt: new Date('2026-10-02T00:00:00.000Z') },
+        { id: 6, rentalListingId: 12, assetIdentifier: 'Bike 06', status: 'RENTED', notes: null, createdAt: new Date('2026-10-03T00:00:00.000Z') },
+        { id: 5, rentalListingId: 12, assetIdentifier: 'Bike 05', status: 'MAINTENANCE', notes: 'Chain', createdAt: new Date('2026-10-04T00:00:00.000Z') },
+      ],
+    })];
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data.assets.map((a) => a.id), [4, 5, 6, 9]);
+    assert.deepEqual(body.data.assets.map((a) => a.status), ['AVAILABLE', 'MAINTENANCE', 'RENTED', 'RETIRED']);
+    for (const asset of body.data.assets) {
+      assert.deepEqual(Object.keys(asset).sort(), ['assetIdentifier', 'createdAt', 'id', 'notes', 'status']);
+    }
+    assert.equal(body.data.assets[0].notes, 'New tyres');
+    assert.equal(body.data.assets[3].notes, null);
+    assert.equal(body.data.assets[0].createdAt, '2026-10-02T00:00:00.000Z');
+  });
+
+  test('a rental with no physical assets returns assets: []', async () => {
+    rows = [detailListing(12, { assets: [] })];
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.data.assets, []);
+  });
+
+  test('Decimal values become numbers: coordinates, price and provider rating', async () => {
+    rows = [detailListing(12, {
+      rentalPrice: new Prisma.Decimal('1234.50'),
+      vehicleDetail: { ...listing(12).vehicleDetail, latitude: new Prisma.Decimal('-33.8688000'), longitude: new Prisma.Decimal('151.2093000') },
+    })];
+    const { body } = await get('/api/rentals/12');
+    const { latitude, longitude } = body.data.vehicle;
+    assert.equal(typeof latitude, 'number');
+    assert.equal(typeof longitude, 'number');
+    assert.deepEqual([latitude, longitude], [-33.8688, 151.2093]);
+    assert.equal(body.data.rentalPrice, 1234.5);
+    assert.equal(body.data.provider.overallRating, 4.5);
+  });
+
+  test('uses "vehicle" and "equipment" in the response, never the Prisma relation names', async () => {
+    const { body } = await get('/api/rentals/12');
+    assert.ok('vehicle' in body.data && 'equipment' in body.data);
+    assert.equal(body.data.vehicleDetail, undefined);
+    assert.equal(body.data.equipmentDetail, undefined);
+  });
+
+  test('equipment rental: equipment details returned, vehicle: null', async () => {
+    rows = [detailListing(14, {
+      itemType: 'EQUIPMENT',
+      equipmentDetail: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+    })];
+    const { body } = await get('/api/rentals/14');
+    assert.equal(body.data.vehicle, null);
+    assert.deepEqual(body.data.equipment, { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' });
+  });
+
+  test('images: primary first, then oldest; none -> images [] and primaryImageUrl null', async () => {
+    rows = [detailListing(12), detailListing(15, { images: [] })];
+    assert.deepEqual((await get('/api/rentals/12')).body.data.images.map((i) => i.id), [122, 121]);
+    const { body } = await get('/api/rentals/15');
+    assert.deepEqual(body.data.images, []);
+    assert.equal(body.data.primaryImageUrl, null);
+  });
+
+  test('never exposes provider account data, private provider fields or internal ids', async () => {
+    const { body } = await get('/api/rentals/12');
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
+    assert.equal(lastQuery.select.provider.select.user, undefined, 'user account not even selected');
+  });
+
+  for (const bad of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '%205', '12abc', '2147483648', '99999999999999999999']) {
+    test(`invalid ID "${bad}" -> 400 and the database is not queried`, async () => {
+      const { response, body } = await get(`/api/rentals/${bad}`);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assert.equal(lastQuery, null, 'database not queried');
+    });
+  }
+
+  test('largest 32-bit id is accepted and simply not found', async () => {
+    const { response } = await get('/api/rentals/2147483647');
+    assert.equal(response.status, 404);
+    assert.equal(lastQuery.where.id, 2147483647);
+  });
+
+  test('nonexistent rental -> 404', async () => {
+    const { response, body } = await get('/api/rentals/999');
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+  });
+
+  for (const status of ['INACTIVE', 'DEACTIVATED']) {
+    test(`${status} rental -> 404, the same response as a missing one`, async () => {
+      rows = [detailListing(12, { status })];
+      const { response, body } = await get('/api/rentals/12');
+      assert.equal(response.status, 404);
+      assert.deepEqual(body, { status: 'error', message: 'Rental with ID 12 was not found.' });
+    });
+  }
+
+  test('database unreachable -> 503 without connection details', async () => {
+    console.error = () => {};
+    failWith = new Prisma.PrismaClientInitializationError("Can't reach database server at `gateway01.example.tidbcloud.com:4000`", '5.22.0');
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+    assert.ok(!JSON.stringify(body).includes('tidbcloud'));
+  });
+
+  test('unexpected error -> 500 without leaking details', async () => {
+    console.error = () => {};
+    failWith = new Error('SELECT ... secret table detail');
+    const { response, body } = await get('/api/rentals/12');
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while loading the rental' });
+  });
+
+  test('the feed route is unchanged: /api/rentals still returns the page shape', async () => {
+    const { response, body } = await get('/api/rentals?limit=2');
+    assert.equal(response.status, 200);
+    assert.deepEqual(Object.keys(body.data).sort(), ['nextCursor', 'rentals']);
+    assert.deepEqual(ids(body), [13, 12]);
+  });
+});
+
+// ---------- POST /api/rentals ----------
+describe('POST /api/rentals', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const post = async (body, { token = tokenFor(1), headers = {} } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }), ...headers },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+
+  // What the app's create form sends, plus a category
+  const validBody = () => ({
+    title: 'Honda bikes for rent',
+    description: 'Three scooters, helmets included',
+    condition: 'Good',
+    rentalPrice: 1500,
+    rentalPeriod: 'DAILY',
+    itemType: 'VEHICLE',
+    categoryId: 1,
+    vehicle: {
+      vehicleType: 'MOTORCYCLE',
+      makeModel: 'Honda Dio 110cc',
+      specifications: null,
+      pickupLocationName: 'Sabaragamuwa Uni Main Gate',
+      latitude: 6.7146683,
+      longitude: 80.7871215,
+    },
+    assets: [{ assetIdentifier: 'Bike 01', notes: null }],
+  });
+  const withChanges = (changes) => ({ ...validBody(), ...changes });
+  const withVehicle = (changes) => ({ ...validBody(), vehicle: { ...validBody().vehicle, ...changes } });
+
+  beforeEach(() => {
+    rows = [];
+  });
+
+  // Nothing was written and (when validation fails early) the database was never asked
+  const assertNothingCreated = ({ transactionStarted = false } = {}) => {
+    assert.equal(rows.length, 0, 'no listing stored');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+  };
+
+  // 1. Successful creation
+  test('creates a listing: 201 with the listing in the GET /api/rentals/:id shape', async () => {
+    const { response, body } = await post(validBody());
+    assert.equal(response.status, 201);
+    assert.equal(body.status, 'success');
+    assert.equal(body.message, 'Rental listing created successfully.');
+    assert.deepEqual(body.data, {
+      id: 1000,
+      title: 'Honda bikes for rent',
+      description: 'Three scooters, helmets included',
+      condition: 'Good',
+      rentalPrice: 1500,
+      rentalPeriod: 'DAILY',
+      itemType: 'VEHICLE',
+      status: 'ACTIVE',
+      createdAt: '2026-12-05T09:00:00.000Z',
+      updatedAt: '2026-12-05T09:00:00.000Z',
+      primaryImageUrl: null,
+      images: [],
+      category: { id: 1, name: 'Vehicles', slug: 'vehicles' },
+      provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'PENDING', overallRating: 0, totalReviews: 0 },
+      vehicle: {
+        vehicleType: 'MOTORCYCLE',
+        makeModel: 'Honda Dio 110cc',
+        specifications: null,
+        pickupLocationName: 'Sabaragamuwa Uni Main Gate',
+        latitude: 6.7146683,
+        longitude: 80.7871215,
+      },
+      equipment: null,
+      assets: [{ id: 9000, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: '2026-12-05T09:00:00.000Z' }],
+    });
+  });
+
+  test('the created rental is stored and GET /api/rentals/:id returns exactly the same data', async () => {
+    const created = (await post(validBody())).body.data;
+    assert.equal(rows.length, 1);
+    const { response, body } = await get(`/api/rentals/${created.id}`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.data, created);
+  });
+
+  test('writes inside one transaction: category check, listing (+ vehicle details), assets, read back', async () => {
+    await post(validBody());
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['category.findUnique', 'rentalListing.create', 'rentalAsset.createMany', 'rentalListing.findUnique']);
+    assert.equal(lastCreateData.providerId, 7, 'provider from the token, not the body');
+    assert.equal(lastCreateData.status, undefined, 'listing status left to the schema default (ACTIVE)');
+    assert.equal(lastCreateData.rentalPrice, '1500', 'price passed as exact decimal text');
+    assert.deepEqual(lastCreateData.vehicleDetail.create, {
+      vehicleType: 'MOTORCYCLE', makeModel: 'Honda Dio 110cc', specifications: null,
+      pickupLocationName: 'Sabaragamuwa Uni Main Gate', latitude: '6.7146683', longitude: '80.7871215',
+    });
+    assert.equal(lastCreateData.equipmentDetail, undefined);
+  });
+
+  test('text is trimmed, coordinates rounded to 7 decimals, rental period defaults to DAILY', async () => {
+    const body = withChanges({ title: '  Honda bikes  ', condition: ' Good ', rentalPeriod: undefined, rentalPrice: '1250.50' });
+    body.vehicle = { ...body.vehicle, makeModel: ' Honda Dio ', pickupLocationName: ' Main Gate ', latitude: 6.92712345678, longitude: 79.86123456789 };
+    const { response, body: res } = await post(body);
+    assert.equal(response.status, 201);
+    assert.equal(res.data.title, 'Honda bikes');
+    assert.equal(res.data.condition, 'Good');
+    assert.equal(res.data.rentalPeriod, 'DAILY');
+    assert.equal(res.data.rentalPrice, 1250.5);
+    assert.deepEqual([res.data.vehicle.makeModel, res.data.vehicle.pickupLocationName], ['Honda Dio', 'Main Gate']);
+    assert.deepEqual([res.data.vehicle.latitude, res.data.vehicle.longitude], [6.9271235, 79.8612346]);
+  });
+
+  // 2. Multiple physical assets
+  test('creates several physical assets with the listing', async () => {
+    const { response, body } = await post(withChanges({
+      assets: [
+        { assetIdentifier: '  Bike 01 ', notes: '  Red frame  ' },
+        { assetIdentifier: 'Bike 02', notes: '' },
+        { assetIdentifier: 'Bike 03', notes: null, status: 'MAINTENANCE' },
+        { assetIdentifier: 'Bike 04' },
+      ],
+    }));
+    assert.equal(response.status, 201);
+    assert.deepEqual(body.data.assets.map(({ id, assetIdentifier, status, notes }) => ({ id, assetIdentifier, status, notes })), [
+      { id: 9000, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: 'Red frame' },
+      { id: 9001, assetIdentifier: 'Bike 02', status: 'AVAILABLE', notes: null },
+      { id: 9002, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: null },
+      { id: 9003, assetIdentifier: 'Bike 04', status: 'AVAILABLE', notes: null },
+    ]);
+    assert.deepEqual(lastCreateManyData, [
+      { assetIdentifier: 'Bike 01', notes: 'Red frame', status: 'AVAILABLE', rentalListingId: 1000 },
+      { assetIdentifier: 'Bike 02', notes: null, status: 'AVAILABLE', rentalListingId: 1000 },
+      { assetIdentifier: 'Bike 03', notes: null, status: 'MAINTENANCE', rentalListingId: 1000 },
+      { assetIdentifier: 'Bike 04', notes: null, status: 'AVAILABLE', rentalListingId: 1000 },
+    ], 'all assets in one createMany, each linked to the new listing');
+  });
+
+  test('accepts the largest allowed values: 100 assets, 100-character identifier, 255-character notes', async () => {
+    const assets = Array.from({ length: 100 }, (_, i) => ({ assetIdentifier: `Bike ${i + 1}`, notes: null }));
+    assets[0] = { assetIdentifier: 'x'.repeat(100), notes: 'n'.repeat(255) };
+    const { response, body } = await post(withChanges({ assets }));
+    assert.equal(response.status, 201);
+    assert.equal(body.data.assets.length, 100);
+  });
+
+  test('equipment listing: equipment details stored, vehicle null', async () => {
+    const { response, body } = await post(withChanges({
+      itemType: 'EQUIPMENT', categoryId: 2, vehicle: undefined,
+      equipment: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+      assets: [{ assetIdentifier: 'Tent A' }, { assetIdentifier: 'Tent B' }],
+    }));
+    assert.equal(response.status, 201);
+    assert.equal(body.data.vehicle, null);
+    assert.deepEqual(body.data.equipment, { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' });
+    assert.equal(body.data.assets.length, 2);
+  });
+
+  test('OTHER listing needs no vehicle or equipment details', async () => {
+    const { response, body } = await post(withChanges({ itemType: 'OTHER', vehicle: null }));
+    assert.equal(response.status, 201);
+    assert.equal(body.data.vehicle, null);
+    assert.equal(body.data.equipment, null);
+  });
+
+  // 3. Missing required fields
+  for (const [field, message] of [
+    ['title', 'Title is required.'],
+    ['description', 'Description is required.'],
+    ['condition', 'Condition is required.'],
+    ['rentalPrice', 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['itemType', 'Item type must be one of: VEHICLE, EQUIPMENT, OTHER.'],
+    ['categoryId', 'categoryId must be a positive whole number.'],
+    ['vehicle', 'Vehicle details are required for VEHICLE listings.'],
+    ['assets', 'At least one physical asset is required.'],
+  ]) {
+    test(`missing ${field} -> 400 "${message}"`, async () => {
+      const body = validBody();
+      delete body[field];
+      const { response, body: res } = await post(body);
+      assert.equal(response.status, 400);
+      assert.deepEqual(res, { status: 'error', message });
+      assertNothingCreated();
+    });
+  }
+
+  for (const [field, message] of [
+    ['vehicleType', 'Vehicle type must be one of: MOTORCYCLE, CAR, THREE_WHEELER, BICYCLE.'],
+    ['makeModel', 'Make and model is required.'],
+    ['pickupLocationName', 'Pickup location name is required.'],
+    ['latitude', 'Latitude must be a number between -90 and 90.'],
+    ['longitude', 'Longitude must be a number between -180 and 180.'],
+  ]) {
+    test(`missing vehicle.${field} -> 400`, async () => {
+      const body = validBody();
+      delete body.vehicle[field];
+      const { response, body: res } = await post(body);
+      assert.equal(response.status, 400);
+      assert.deepEqual(res, { status: 'error', message });
+      assertNothingCreated();
+    });
+  }
+
+  for (const [label, body, message] of [
+    ['blank title', withChanges({ title: '   ' }), 'Title is required.'],
+    ['title over 200 characters', withChanges({ title: 't'.repeat(201) }), 'Title must be 200 characters or fewer.'],
+    ['condition over 100 characters', withChanges({ condition: 'c'.repeat(101) }), 'Condition must be 100 characters or fewer.'],
+    ['description not text', withChanges({ description: 42 }), 'Description is required.'],
+    ['description over the TEXT size', withChanges({ description: 'd'.repeat(65536) }), 'Description is too long.'],
+    ['price 0', withChanges({ rentalPrice: 0 }), 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['negative price', withChanges({ rentalPrice: -5 }), 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['price with 3 decimals', withChanges({ rentalPrice: 10.555 }), 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['price above Decimal(10,2)', withChanges({ rentalPrice: 100000000 }), 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['price not numeric', withChanges({ rentalPrice: 'abc' }), 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).'],
+    ['unknown rental period', withChanges({ rentalPeriod: 'YEARLY' }), 'Rental period must be one of: HOURLY, DAILY, WEEKLY, MONTHLY.'],
+    ['unknown item type', withChanges({ itemType: 'vehicle' }), 'Item type must be one of: VEHICLE, EQUIPMENT, OTHER.'],
+    ['unknown vehicle type', withVehicle({ vehicleType: 'SCOOTER' }), 'Vehicle type must be one of: MOTORCYCLE, CAR, THREE_WHEELER, BICYCLE.'],
+    ['make/model over 150 characters', withVehicle({ makeModel: 'm'.repeat(151) }), 'Make and model must be 150 characters or fewer.'],
+    ['pickup name over 255 characters', withVehicle({ pickupLocationName: 'p'.repeat(256) }), 'Pickup location name must be 255 characters or fewer.'],
+    ['latitude 91', withVehicle({ latitude: 91 }), 'Latitude must be a number between -90 and 90.'],
+    ['longitude -181', withVehicle({ longitude: -181 }), 'Longitude must be a number between -180 and 180.'],
+    ['latitude as text', withVehicle({ latitude: '6.9' }), 'Latitude must be a number between -90 and 90.'],
+    ['0,0 placeholder coordinates', withVehicle({ latitude: 0, longitude: 0 }), 'Pickup location coordinates are required.'],
+    ['vehicle details on an EQUIPMENT listing', withChanges({ itemType: 'EQUIPMENT', categoryId: 2 }), 'Vehicle details are only allowed for VEHICLE listings.'],
+    ['equipment details on a VEHICLE listing', withChanges({ equipment: { equipmentType: 'CAMPING', pickupLocationName: 'Hostel B' } }), 'Equipment details are only allowed for EQUIPMENT listings.'],
+    ['EQUIPMENT listing without equipment details', withChanges({ itemType: 'EQUIPMENT', categoryId: 2, vehicle: undefined }), 'Equipment details are required for EQUIPMENT listings.'],
+    ['unknown equipment type', withChanges({ itemType: 'EQUIPMENT', categoryId: 2, vehicle: undefined, equipment: { equipmentType: 'TOOLS', pickupLocationName: 'Hostel B' } }), 'Equipment type must be one of: CAMPING, SPORTS, EVENT, ACADEMIC, OTHER.'],
+    ['body is an array', [validBody()], 'Request body must be a JSON object.'],
+  ]) {
+    test(`invalid field (${label}) -> 400`, async () => {
+      const { response, body: res } = await post(body);
+      assert.equal(response.status, 400);
+      assert.deepEqual(res, { status: 'error', message });
+      assertNothingCreated();
+    });
+  }
+
+  // 4. Invalid category
+  for (const [label, categoryId] of [['nonexistent', 999], ['a MARKETPLACE category', 3], ['an inactive rental category', 4]]) {
+    test(`category ${label} -> 400, nothing created`, async () => {
+      const { response, body } = await post(withChanges({ categoryId }));
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'categoryId must refer to an active rental category.' });
+      assertNothingCreated({ transactionStarted: true });
+      assert.deepEqual(txLog, ['category.findUnique'], 'stopped before writing anything');
+    });
+  }
+
+  for (const categoryId of ['1', 0, -1, 1.5, null, 2147483648]) {
+    test(`categoryId ${JSON.stringify(categoryId)} -> 400 without querying the database`, async () => {
+      const { response, body } = await post(withChanges({ categoryId }));
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'categoryId must be a positive whole number.' });
+      assertNothingCreated();
+    });
+  }
+
+  // 5. Invalid asset data
+  for (const [label, assets, message] of [
+    ['empty list', [], 'At least one physical asset is required.'],
+    ['not a list', { assetIdentifier: 'Bike 01' }, 'At least one physical asset is required.'],
+    ['more than 100 assets', Array.from({ length: 101 }, (_, i) => ({ assetIdentifier: `Bike ${i}` })), 'A listing can have at most 100 physical assets.'],
+    ['entry is not an object', ['Bike 01'], 'Asset 1: must be an object with an assetIdentifier.'],
+    ['entry is null', [{ assetIdentifier: 'Bike 01' }, null], 'Asset 2: must be an object with an assetIdentifier.'],
+    ['missing identifier', [{ notes: 'x' }], 'Asset 1: Asset identifier is required.'],
+    ['blank identifier', [{ assetIdentifier: 'Bike 01' }, { assetIdentifier: '   ' }], 'Asset 2: Asset identifier is required.'],
+    ['identifier not text', [{ assetIdentifier: 7 }], 'Asset 1: Asset identifier is required.'],
+    ['identifier over 100 characters', [{ assetIdentifier: 'x'.repeat(101) }], 'Asset 1: Asset identifier must be 100 characters or fewer.'],
+    ['notes over 255 characters', [{ assetIdentifier: 'Bike 01', notes: 'n'.repeat(256) }], 'Asset 1: Notes must be 255 characters or fewer.'],
+    ['notes not text', [{ assetIdentifier: 'Bike 01', notes: 5 }], 'Asset 1: Notes must be text.'],
+    ['unknown status', [{ assetIdentifier: 'Bike 01', status: 'BOOKED' }], 'Asset 1: Status must be one of: AVAILABLE, RENTED, MAINTENANCE, RETIRED.'],
+    ['lower-case status', [{ assetIdentifier: 'Bike 01', status: 'available' }], 'Asset 1: Status must be one of: AVAILABLE, RENTED, MAINTENANCE, RETIRED.'],
+  ]) {
+    test(`invalid assets (${label}) -> 400, nothing created`, async () => {
+      const { response, body } = await post(withChanges({ assets }));
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingCreated();
+    });
+  }
+
+  test('identifiers and notes are counted in characters like the database (emoji = 1)', async () => {
+    const { response } = await post(withChanges({ assets: [{ assetIdentifier: '🚲'.repeat(100), notes: '🔧'.repeat(255) }] }));
+    assert.equal(response.status, 201);
+  });
+
+  // 6. Duplicate asset identifiers
+  for (const [label, second] of [['different letter case', 'BIKE 01'], ['surrounding spaces', '  bike 01 ']]) {
+    test(`duplicate identifiers (${label}) -> 400, nothing created`, async () => {
+      const { response, body } = await post(withChanges({ assets: [{ assetIdentifier: 'Bike 01' }, { assetIdentifier: 'Bike 02' }, { assetIdentifier: second }] }));
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, {
+        status: 'error',
+        message: `Asset 3: Asset identifier "${second.trim()}" is already used by Asset 1. Identifiers must be unique within a listing.`,
+      });
+      assertNothingCreated();
+    });
+  }
+
+  test('identifiers that differ only in inner spacing are different assets', async () => {
+    const { response } = await post(withChanges({ assets: [{ assetIdentifier: 'Bike 01' }, { assetIdentifier: 'Bike  01' }] }));
+    assert.equal(response.status, 201);
+  });
+
+  // 7. Unauthenticated requests
+  for (const [label, token, status, message] of [
+    ['no token', null, 401, 'Access denied. No token provided.'],
+    ['malformed token', 'not-a-jwt', 401, 'Invalid or malformed token.'],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401, 'Invalid or malformed token.'],
+    ['expired token', 'EXPIRED', 401, 'Token has expired. Please login again.'],
+    ['user no longer exists', 'DELETED_USER', 401, 'Invalid token: User no longer exists.'],
+    ['suspended account', 'SUSPENDED_USER', 403, 'Account is suspended. Access denied.'],
+  ]) {
+    test(`${label} -> ${status}, nothing created`, async () => {
+      const resolved = { EXPIRED: tokenFor(1, { expiresIn: -10 }), DELETED_USER: tokenFor(404), SUSPENDED_USER: tokenFor(3) }[token] ?? token;
+      const { response, body } = await post(validBody(), { token: resolved });
+      assert.equal(response.status, status);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingCreated();
+    });
+  }
+
+  // 8. User without a provider profile
+  test('authenticated user without a provider profile -> 403, nothing created', async () => {
+    const { response, body } = await post(validBody(), { token: tokenFor(2) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to create rental listings.' });
+    assertNothingCreated();
+  });
+
+  test('provider profile is checked before the body, so a non-provider learns nothing about validation', async () => {
+    const { response } = await post({}, { token: tokenFor(2) });
+    assert.equal(response.status, 403);
+  });
+
+  // 9. Transaction rollback when asset creation fails
+  test('asset creation fails -> listing written earlier in the transaction is rolled back, 500', async () => {
+    console.error = () => {};
+    failAssetsWith = new Error('Deadlock found when trying to get lock; try restarting transaction');
+    const { response, body } = await post(withChanges({ assets: [{ assetIdentifier: 'Bike 01' }, { assetIdentifier: 'Bike 02' }] }));
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while creating the rental' });
+    assert.deepEqual(txLog, ['category.findUnique', 'rentalListing.create', 'rentalAsset.createMany'], 'the listing was created inside the transaction first');
+    assert.equal(rows.length, 0, 'no listing left behind');
+    assert.equal((await get('/api/rentals/1000')).response.status, 404, 'the rolled-back listing cannot be fetched');
+  });
+
+  test('after a rolled-back attempt, the next request creates exactly one complete listing', async () => {
+    console.error = () => {};
+    failAssetsWith = new Error('write conflict');
+    await post(validBody());
+    failAssetsWith = null;
+    const { response, body } = await post(validBody());
+    assert.equal(response.status, 201);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].assets.length, 1);
+    assert.equal(body.data.assets.length, 1);
+  });
+
+  // 10. Safe error responses
+  test('unexpected database error -> 500 with a generic message, no internal details', async () => {
+    console.error = () => {};
+    failAssetsWith = new Error("Duplicate entry 'x' for key 'rental_assets.secret_index' at gateway01.example.tidbcloud.com");
+    const { response, body } = await post(validBody());
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while creating the rental' });
+    assert.ok(!JSON.stringify(body).match(/tidbcloud|secret_index|Duplicate/));
+  });
+
+  test('database unreachable -> 503', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server at `gateway01.example.tidbcloud.com:4000`", '5.22.0');
+    const { response, body } = await post(validBody());
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+    assert.equal(rows.length, 0);
+  });
+
+  test('transaction could not start or timed out (P2028) -> 503', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error: Unable to start a transaction in the given time.', { code: 'P2028', clientVersion: '5.22.0' });
+    const { response, body } = await post(validBody());
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('response never exposes private provider or account data', async () => {
+    const { body } = await post(validBody());
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'provider@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  test('client cannot choose the provider, listing status or id', async () => {
+    const { response, body } = await post(withChanges({ providerId: 999, status: 'INACTIVE', id: 5, assets: [{ assetIdentifier: 'Bike 01', id: 77, rentalListingId: 3 }] }));
+    assert.equal(response.status, 201);
+    assert.equal(lastCreateData.providerId, 7);
+    assert.equal(lastCreateData.status, undefined);
+    assert.equal(lastCreateData.id, undefined);
+    assert.deepEqual(lastCreateManyData, [{ assetIdentifier: 'Bike 01', notes: null, status: 'AVAILABLE', rentalListingId: 1000 }]);
+    assert.equal(body.data.status, 'ACTIVE');
+    assert.equal(body.data.id, 1000);
+  });
+
+  test('GET routes are unchanged and stay public (no token needed)', async () => {
+    rows = [detailListing(12)];
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+  });
+});
+
+describe('POST /api/rentals/:id/assets', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const addAssets = async (rentalId, body, { token = tokenFor(1) } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/assets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+  const validBody = () => ({
+    assets: [
+      { assetIdentifier: 'Bike 04', notes: null },
+      { assetIdentifier: 'Bike 05', notes: 'New helmet' },
+    ],
+  });
+  const assetsOf = (id) => rows.find((row) => row.id === id).assets;
+  const identifiersOf = (id) => assetsOf(id).map((asset) => asset.assetIdentifier);
+
+  // Listing 12 belongs to provider 7 (user 1) and has Bike 01-03; listing 13 also belongs to provider 7
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(13, {
+        assets: [{ id: 601, rentalListingId: 13, assetIdentifier: 'Scooter A', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] }],
+      }),
+    ];
+  });
+
+  // Listing 12 still has exactly its original three assets, and (when the request failed early) the database was never asked
+  const assertNothingAdded = ({ transactionStarted = false } = {}) => {
+    assert.deepEqual(identifiersOf(12), ['Bike 03', 'Bike 01', 'Bike 02'], 'listing 12 assets unchanged');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalAsset.createMany') || failAssetsWith, 'no assets inserted');
+  };
+
+  // ---------- success ----------
+  test('adds several assets: 201 with only the new assets', async () => {
+    const { response, body } = await addAssets(12, validBody());
+    assert.equal(response.status, 201);
+    assert.deepEqual(body, {
+      status: 'success',
+      message: '2 assets added successfully.',
+      data: {
+        rentalId: 12,
+        assets: [
+          { id: 9000, assetIdentifier: 'Bike 04', status: 'AVAILABLE', notes: null, createdAt: '2026-12-05T09:00:00.000Z' },
+          { id: 9001, assetIdentifier: 'Bike 05', status: 'AVAILABLE', notes: 'New helmet', createdAt: '2026-12-05T09:00:00.000Z' },
+        ],
+      },
+    });
+  });
+
+  test('the new assets are stored and GET /api/rentals/:id shows them after the existing ones', async () => {
+    const created = (await addAssets(12, validBody())).body.data.assets;
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(
+      body.data.assets.map((asset) => asset.assetIdentifier),
+      ['Bike 01', 'Bike 02', 'Bike 03', 'Bike 04', 'Bike 05']
+    );
+    assert.deepEqual(body.data.assets.slice(3), created);
+  });
+
+  test('a single asset gets a singular message', async () => {
+    const { response, body } = await addAssets(12, { assets: [{ assetIdentifier: 'Bike 04' }] });
+    assert.equal(response.status, 201);
+    assert.equal(body.message, '1 asset added successfully.');
+    assert.equal(body.data.assets.length, 1);
+  });
+
+  test('steps run in one transaction: find listing, read its assets, insert, read back', async () => {
+    await addAssets(12, validBody());
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findMany', 'rentalAsset.createMany', 'rentalAsset.findMany']);
+  });
+
+  test('trims text, stores blank notes as null, defaults status to AVAILABLE and keeps an explicit status', async () => {
+    const { response } = await addAssets(12, {
+      assets: [
+        { assetIdentifier: '  Bike 04  ', notes: '   ' },
+        { assetIdentifier: 'Bike 05', notes: '  Flat tyre  ', status: 'MAINTENANCE' },
+      ],
+    });
+    assert.equal(response.status, 201);
+    assert.deepEqual(lastCreateManyData, [
+      { assetIdentifier: 'Bike 04', notes: null, status: 'AVAILABLE', rentalListingId: 12 },
+      { assetIdentifier: 'Bike 05', notes: 'Flat tyre', status: 'MAINTENANCE', rentalListingId: 12 },
+    ]);
+  });
+
+  test('client cannot choose asset ids or move assets to another listing', async () => {
+    const { response, body } = await addAssets(12, { assets: [{ assetIdentifier: 'Bike 04', id: 77, rentalListingId: 13 }] });
+    assert.equal(response.status, 201);
+    assert.deepEqual(lastCreateManyData, [{ assetIdentifier: 'Bike 04', notes: null, status: 'AVAILABLE', rentalListingId: 12 }]);
+    assert.equal(body.data.assets[0].id, 9000);
+    assert.deepEqual(identifiersOf(13), ['Scooter A']);
+  });
+
+  test('works for a listing that has no assets yet', async () => {
+    rows = [detailListing(12, { assets: [] })];
+    const { response, body } = await addAssets(12, validBody());
+    assert.equal(response.status, 201);
+    assert.equal(body.data.assets.length, 2);
+    assert.deepEqual(identifiersOf(12), ['Bike 04', 'Bike 05']);
+  });
+
+  test('the owner can add assets to an INACTIVE listing', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response } = await addAssets(12, validBody());
+    assert.equal(response.status, 201);
+    assert.equal(assetsOf(12).length, 5);
+  });
+
+  test('an identifier used by another listing is allowed (unique per listing)', async () => {
+    const { response } = await addAssets(12, { assets: [{ assetIdentifier: 'Scooter A' }] });
+    assert.equal(response.status, 201);
+    assert.deepEqual(identifiersOf(12), ['Bike 03', 'Bike 01', 'Bike 02', 'Scooter A']);
+  });
+
+  test('different inner spacing is a different identifier', async () => {
+    const { response } = await addAssets(12, { assets: [{ assetIdentifier: 'Bike  01' }] });
+    assert.equal(response.status, 201);
+  });
+
+  // ---------- listing size limit ----------
+  const listingWithAssets = (count) =>
+    detailListing(12, {
+      assets: Array.from({ length: count }, (_, i) => ({
+        id: 100 + i, rentalListingId: 12, assetIdentifier: `Old ${i + 1}`, status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [],
+      })),
+    });
+  const newAssets = (count) => ({ assets: Array.from({ length: count }, (_, i) => ({ assetIdentifier: `New ${i + 1}` })) });
+
+  test('a listing can reach exactly 100 assets', async () => {
+    rows = [listingWithAssets(97)];
+    const { response, body } = await addAssets(12, newAssets(3));
+    assert.equal(response.status, 201);
+    assert.equal(body.data.assets.length, 3);
+    assert.equal(assetsOf(12).length, 100);
+  });
+
+  test('400 when the listing would go over 100 assets; nothing is added', async () => {
+    rows = [listingWithAssets(98)];
+    const { response, body } = await addAssets(12, newAssets(3));
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'This listing already has 98 physical assets. A listing can have at most 100.' });
+    assert.equal(assetsOf(12).length, 98);
+    assert.ok(!txLog.includes('rentalAsset.createMany'));
+  });
+
+  // ---------- invalid rental id ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '2147483648', '99999999999999999999']) {
+    test(`400 for rental id ${badId}, before any database access`, async () => {
+      const { response, body } = await addAssets(badId, validBody());
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingAdded();
+    });
+  }
+
+  // ---------- invalid body ----------
+  const invalidBodies = [
+    ['body is an array', [{ assetIdentifier: 'Bike 04' }], 'Request body must be a JSON object.'],
+    ['assets missing', {}, 'At least one physical asset is required.'],
+    ['assets empty', { assets: [] }, 'At least one physical asset is required.'],
+    ['assets not a list', { assets: { assetIdentifier: 'Bike 04' } }, 'At least one physical asset is required.'],
+    ['more than 100 assets', newAssets(101), 'A listing can have at most 100 physical assets.'],
+    ['asset not an object', { assets: ['Bike 04'] }, 'Asset 1: must be an object with an assetIdentifier.'],
+    ['asset is null', { assets: [{ assetIdentifier: 'Bike 04' }, null] }, 'Asset 2: must be an object with an assetIdentifier.'],
+    ['identifier missing', { assets: [{ notes: 'x' }] }, 'Asset 1: Asset identifier is required.'],
+    ['identifier blank', { assets: [{ assetIdentifier: '   ' }] }, 'Asset 1: Asset identifier is required.'],
+    ['identifier not text', { assets: [{ assetIdentifier: 4 }] }, 'Asset 1: Asset identifier is required.'],
+    ['identifier too long', { assets: [{ assetIdentifier: 'x'.repeat(101) }] }, 'Asset 1: Asset identifier must be 100 characters or fewer.'],
+    ['notes not text', { assets: [{ assetIdentifier: 'Bike 04', notes: 5 }] }, 'Asset 1: Notes must be text.'],
+    ['notes too long', { assets: [{ assetIdentifier: 'Bike 04', notes: 'n'.repeat(256) }] }, 'Asset 1: Notes must be 255 characters or fewer.'],
+    ['unknown status', { assets: [{ assetIdentifier: 'Bike 04', status: 'LOST' }] }, 'Asset 1: Status must be one of: AVAILABLE, RENTED, MAINTENANCE, RETIRED.'],
+    ['lower-case status', { assets: [{ assetIdentifier: 'Bike 04', status: 'available' }] }, 'Asset 1: Status must be one of: AVAILABLE, RENTED, MAINTENANCE, RETIRED.'],
+    [
+      'duplicate in the request (case)',
+      { assets: [{ assetIdentifier: 'Bike 04' }, { assetIdentifier: 'BIKE 04' }] },
+      'Asset 2: Asset identifier "BIKE 04" is already used by Asset 1. Identifiers must be unique within a listing.',
+    ],
+    [
+      'duplicate in the request (surrounding spaces)',
+      { assets: [{ assetIdentifier: 'Bike 04' }, { assetIdentifier: 'Bike 05' }, { assetIdentifier: '  Bike 04 ' }] },
+      'Asset 3: Asset identifier "Bike 04" is already used by Asset 1. Identifiers must be unique within a listing.',
+    ],
+  ];
+  for (const [name, requestBody, message] of invalidBodies) {
+    test(`400 when ${name}, before any database access`, async () => {
+      const { response, body } = await addAssets(12, requestBody);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingAdded();
+    });
+  }
+
+  test('identifier length counts an emoji as one character', async () => {
+    const { response } = await addAssets(12, { assets: [{ assetIdentifier: '🚲'.repeat(100) }] });
+    assert.equal(response.status, 201);
+  });
+
+  // ---------- duplicates against existing assets ----------
+  const conflicts = [
+    ['same text', 'Bike 01', 'Asset 1: Asset identifier "Bike 01" is already used by another asset of this listing.'],
+    ['different case', 'bike 02', 'Asset 1: Asset identifier "bike 02" is already used by another asset of this listing.'],
+    ['surrounding spaces', '  BIKE 03  ', 'Asset 1: Asset identifier "BIKE 03" is already used by another asset of this listing.'],
+  ];
+  for (const [name, identifier, message] of conflicts) {
+    test(`409 when an identifier matches an existing asset (${name}); nothing is added`, async () => {
+      const { response, body } = await addAssets(12, { assets: [{ assetIdentifier: 'Bike 04' }, { assetIdentifier: identifier }] });
+      assert.equal(response.status, 409);
+      assert.deepEqual(body, { status: 'error', message: message.replace('Asset 1', 'Asset 2') });
+      assertNothingAdded({ transactionStarted: true });
+      assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findMany']);
+    });
+  }
+
+  test('409 also matches an existing identifier stored with stray spaces or another case', async () => {
+    rows = [detailListing(12, { assets: [{ id: 501, rentalListingId: 12, assetIdentifier: ' Bike 09 ', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] }] })];
+    const { response } = await addAssets(12, { assets: [{ assetIdentifier: 'BIKE 09' }] });
+    assert.equal(response.status, 409);
+    assert.equal(assetsOf(12).length, 1);
+  });
+
+  // ---------- authentication ----------
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is added`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await addAssets(12, validBody(), { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingAdded();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the id and body', async () => {
+    for (const [id, requestBody] of [[12, validBody()], ['abc', {}]]) {
+      const { response, body } = await addAssets(id, requestBody, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to manage rental assets.' });
+    }
+    assertNothingAdded();
+  });
+
+  // ---------- ownership and missing listings ----------
+  test("403 when another provider tries to add assets to the listing; nothing is added", async () => {
+    const { response, body } = await addAssets(12, validBody(), { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only add assets to your own rental listings.' });
+    assertNothingAdded({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await addAssets(999, validBody());
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingAdded({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- atomicity and database errors ----------
+  test('rolls back when inserting the assets fails: nothing is kept, and the next request works', async () => {
+    console.error = () => {};
+    failAssetsWith = new Error('connection lost mid-insert');
+    const { response, body } = await addAssets(12, validBody());
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while adding rental assets' });
+    assert.ok(txLog.includes('rentalAsset.createMany'), 'the insert was attempted');
+    assertNothingAdded({ transactionStarted: true });
+    assert.equal((await get('/api/rentals/12')).body.data.assets.length, 3);
+
+    failAssetsWith = null;
+    const retry = await addAssets(12, validBody());
+    assert.equal(retry.response.status, 201);
+    assert.equal(assetsOf(12).length, 5);
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await addAssets(12, validBody());
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await addAssets(12, validBody());
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await addAssets(12, validBody());
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private or internal fields', async () => {
+    const { body } = await addAssets(12, validBody());
+    const text = JSON.stringify(body);
+    for (const secret of ['"rentalListingId"', '"bookings"', '"providerId"', 'passwordHash', 'provider@campus.ac.lk', 'student-id.pdf', 'internal admin note']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('GET /api/rentals, GET /api/rentals/:id and POST /api/rentals keep working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    const details = await get('/api/rentals/12');
+    assert.equal(details.response.status, 200);
+    assert.equal(details.body.data.assets.length, 3);
+
+    rows = [];
+    const created = await fetch(`${baseUrl}/api/rentals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+      body: JSON.stringify({
+        title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+        assets: [{ assetIdentifier: 'Bike 01' }],
+      }),
+    });
+    assert.equal(created.status, 201);
   });
 });
