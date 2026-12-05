@@ -1,5 +1,5 @@
 import { Prisma } from '@prisma/client';
-import rentalService from '../services/rental.service.js';
+import rentalService, { RentalValidationError, validateCreateRentalInput } from '../services/rental.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -96,6 +96,57 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while loading the rental',
+      });
+    }
+  }
+
+  /**
+   * Handle rental listing creation (listing + vehicle/equipment details + physical assets)
+   * POST /api/rentals (authenticated)
+   */
+  async createRental(req, res) {
+    try {
+      // authenticate attaches the provider profile; only users who have one can list rentals
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to create rental listings.',
+        });
+      }
+
+      const input = validateCreateRentalInput(req.body);
+      const rental = await rentalService.createRental(providerId, input);
+
+      return res.status(201).json({
+        status: 'success',
+        message: 'Rental listing created successfully.',
+        data: rental,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({
+          status: 'error',
+          message: error.message,
+        });
+      }
+
+      console.error('Failed to create rental:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while creating the rental',
       });
     }
   }
