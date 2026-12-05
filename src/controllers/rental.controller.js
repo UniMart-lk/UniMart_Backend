@@ -6,15 +6,16 @@ import rentalService, {
   RentalValidationError,
   validateAddAssetsInput,
   validateCreateRentalInput,
+  validateUpdateAssetInput,
 } from '../services/rental.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
-// RentalListing.id is a 32-bit Int; larger values cannot exist and would make Prisma throw a validation error
+// RentalListing.id and RentalAsset.id are 32-bit Ints; larger values cannot exist and would make Prisma throw a validation error
 const MAX_RENTAL_ID = 2147483647;
 
 /**
- * Read a rental id from a route parameter
+ * Read a rental (or asset) id from a route parameter
  * Digits only: Number() alone would accept '1e3', '0x1A' or ' 5'
  * @param {string} value - e.g. req.params.id
  * @returns {number|null} null when the value is not a valid rental id
@@ -228,6 +229,78 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while adding rental assets',
+      });
+    }
+  }
+
+  /**
+   * Handle a partial update (assetIdentifier, status, notes) of one physical asset of a provider's rental listing
+   * PATCH /api/rentals/:id/assets/:assetId (authenticated)
+   */
+  async updateRentalAsset(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage rental assets.',
+        });
+      }
+
+      const rentalId = parseRentalIdParam(req.params.id);
+      if (rentalId === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const assetId = parseRentalIdParam(req.params.assetId);
+      if (assetId === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Asset ID must be a valid positive integer.',
+        });
+      }
+
+      const changes = validateUpdateAssetInput(req.body);
+      const asset = await rentalService.updateAsset(providerId, rentalId, assetId, changes);
+
+      return res.status(200).json({
+        status: 'success',
+        message: 'Asset updated successfully.',
+        data: { rentalId, asset },
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to update rental asset:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while updating the rental asset',
       });
     }
   }
