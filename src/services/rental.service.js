@@ -31,6 +31,36 @@ export class RentalValidationError extends Error {
   }
 }
 
+/**
+ * The rental listing does not exist
+ */
+export class RentalNotFoundError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'RentalNotFoundError';
+  }
+}
+
+/**
+ * The authenticated provider does not own the rental listing
+ */
+export class RentalForbiddenError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'RentalForbiddenError';
+  }
+}
+
+/**
+ * The request conflicts with data already stored (e.g. an asset identifier the listing already uses)
+ */
+export class RentalConflictError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'RentalConflictError';
+  }
+}
+
 // Characters as the database counts them in utf8mb4 VarChar columns (an emoji is one character)
 const characterCount = (text) => Array.from(text).length;
 
@@ -204,6 +234,22 @@ export function validateCreateRentalInput(body) {
   };
 }
 
+/**
+ * Validate and normalise an add-assets request body: { assets: [{ assetIdentifier, notes?, status? }] }
+ * Uses the same asset rules as rental creation (identifier, notes, status, 1-100 assets, no duplicates in the request).
+ * Fields the client must not set (asset id, rentalListingId) are ignored.
+ * @param {*} body - parsed JSON body
+ * @returns {{ assets: Object[] }} clean input for addAssets
+ * @throws {RentalValidationError} with a user-facing message
+ */
+export function validateAddAssetsInput(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RentalValidationError('Request body must be a JSON object.');
+  }
+
+  return { assets: validateAssets(body.assets) };
+}
+
 // Only the fields the rental feed card and map need (UNI-307 database optimization).
 // Large fields such as description and specifications are intentionally left out.
 const rentalFeedSelect = {
@@ -230,6 +276,9 @@ const rentalFeedSelect = {
     },
   },
 };
+
+// Public fields of one physical asset, as the details endpoint and the add-assets endpoint return them
+const assetSelect = { id: true, assetIdentifier: true, status: true, notes: true, createdAt: true };
 
 // Everything the rental details screen shows, including every physical asset.
 // Provider fields are an explicit public summary: no user account, verification documents or rejection notes.
@@ -280,7 +329,7 @@ const rentalDetailSelect = {
     },
   },
   assets: {
-    select: { id: true, assetIdentifier: true, status: true, notes: true, createdAt: true },
+    select: assetSelect,
     orderBy: [{ id: 'asc' }],
   },
 };
@@ -330,6 +379,66 @@ class RentalService {
       });
 
       return toDetailItem(created);
+    });
+  }
+
+  /**
+   * Add physical assets to an existing rental listing owned by the provider, all or nothing
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {Object[]} assets - the assets of validateAddAssetsInput
+   * @returns {Object[]} only the newly created assets, oldest first
+   * @throws {RentalNotFoundError} when the listing does not exist
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalConflictError} when an identifier is already used by one of the listing's assets
+   * @throws {RentalValidationError} when the listing would have more than the maximum number of assets
+   */
+  async addAssets(providerId, rentalId, assets) {
+    // One interactive transaction: the checks and the insert see the same data, and a failure keeps nothing
+    return prisma.$transaction(async (tx) => {
+      const listing = await tx.rentalListing.findUnique({
+        where: { id: rentalId },
+        select: { id: true, providerId: true },
+      });
+      if (!listing) {
+        throw new RentalNotFoundError(`Rental with ID ${rentalId} was not found.`);
+      }
+      if (listing.providerId !== providerId) {
+        throw new RentalForbiddenError('You can only add assets to your own rental listings.');
+      }
+
+      const existing = await tx.rentalAsset.findMany({
+        where: { rentalListingId: listing.id },
+        select: { id: true, assetIdentifier: true },
+      });
+
+      if (existing.length + assets.length > MAX_ASSETS_PER_LISTING) {
+        throw new RentalValidationError(
+          `This listing already has ${existing.length} physical assets. A listing can have at most ${MAX_ASSETS_PER_LISTING}.`
+        );
+      }
+
+      // Same matching as within a request: case and surrounding spaces do not make an identifier different
+      const usedIdentifiers = new Set(existing.map((asset) => asset.assetIdentifier.trim().toLowerCase()));
+      assets.forEach((asset, index) => {
+        if (usedIdentifiers.has(asset.assetIdentifier.toLowerCase())) {
+          throw new RentalConflictError(
+            `Asset ${index + 1}: Asset identifier "${asset.assetIdentifier}" is already used by another asset of this listing.`
+          );
+        }
+      });
+
+      await tx.rentalAsset.createMany({
+        data: assets.map((asset) => ({ ...asset, rentalListingId: listing.id })),
+      });
+
+      // createMany does not return rows on MySQL/TiDB, so read back the rows that did not exist before.
+      // Not "id greater than the last id": TiDB AUTO_INCREMENT ids are unique but not always in insert order.
+      return tx.rentalAsset.findMany({
+        where: { rentalListingId: listing.id, id: { notIn: existing.map((asset) => asset.id) } },
+        select: assetSelect,
+        orderBy: [{ id: 'asc' }],
+      });
     });
   }
 

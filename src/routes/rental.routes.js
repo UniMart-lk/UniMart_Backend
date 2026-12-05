@@ -10,5 +10,6 @@ router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 
 // Authenticated routes
 router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
+router.post('/:id/assets', authenticate, (req, res) => rentalController.addRentalAssets(req, res));
 
 export default router;
