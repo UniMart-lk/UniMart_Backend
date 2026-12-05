@@ -12,5 +12,6 @@ router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
 router.post('/:id/assets', authenticate, (req, res) => rentalController.addRentalAssets(req, res));
 router.patch('/:id/assets/:assetId', authenticate, (req, res) => rentalController.updateRentalAsset(req, res));
+router.delete('/:id/assets/:assetId', authenticate, (req, res) => rentalController.deleteRentalAsset(req, res));
 
 export default router;

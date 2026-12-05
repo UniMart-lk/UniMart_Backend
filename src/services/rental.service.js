@@ -549,6 +549,56 @@ class RentalService {
   }
 
   /**
+   * Delete one physical asset of a rental listing owned by the provider
+   * Refused (nothing deleted) when the asset is referenced by any booking, or when it is the listing's only asset:
+   * RentalBooking.rentalAssetId is onDelete: SetNull, so deleting a booked asset would silently unassign those
+   * bookings and lose their history, and a listing is created with at least one asset. Retiring the asset
+   * (status RETIRED) is the alternative in both cases.
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {number} assetId - positive whole number (validated by the controller)
+   * @returns {Object} the deleted asset
+   * @throws {RentalNotFoundError} when the listing does not exist, or the asset is not one of its assets
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalConflictError} when the asset has bookings or is the listing's last asset
+   */
+  async deleteAsset(providerId, rentalId, assetId) {
+    // One interactive transaction, so the checks and the delete see the same data, and a failure keeps the asset
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only delete assets of your own rental listings.');
+
+      // Looked up within the listing, so an asset of another listing is reported as not found
+      const asset = await tx.rentalAsset.findFirst({
+        where: { id: assetId, rentalListingId: listing.id },
+        select: { id: true },
+      });
+      if (!asset) {
+        throw new RentalNotFoundError(`Asset with ID ${assetId} was not found in rental ${rentalId}.`);
+      }
+
+      // Any booking, in any status: past bookings keep the asset as part of their history
+      const bookingCount = await tx.rentalBooking.count({ where: { rentalAssetId: asset.id } });
+      if (bookingCount > 0) {
+        throw new RentalConflictError(
+          'This asset has bookings and cannot be deleted. Set its status to RETIRED to stop it being rented.'
+        );
+      }
+
+      const assetCount = await tx.rentalAsset.count({ where: { rentalListingId: listing.id } });
+      if (assetCount <= 1) {
+        throw new RentalConflictError(
+          "A rental listing must keep at least one physical asset. Set this asset's status to RETIRED instead."
+        );
+      }
+
+      return tx.rentalAsset.delete({
+        where: { id: asset.id },
+        select: assetSelect,
+      });
+    });
+  }
+
+  /**
    * Get one ACTIVE rental listing with its details and physical assets
    * @param {number} id - positive whole number (validated by the controller)
    * @returns {Object|null} the rental, or null when it does not exist or is not ACTIVE

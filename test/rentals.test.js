@@ -1,8 +1,8 @@
 // Integration tests for GET /api/rentals (UNI-307 rental feed), GET /api/rentals/:id (rental details) and
 // POST /api/rentals (create a listing with its physical assets), POST /api/rentals/:id/assets (add assets to a listing)
-// and PATCH /api/rentals/:id/assets/:assetId (update one asset).
+// PATCH /api/rentals/:id/assets/:assetId (update one asset) and DELETE /api/rentals/:id/assets/:assetId (delete one asset).
 // Runs the real Express app; the Prisma calls these routes make (rentalListing.findMany / findFirst, user.findUnique
-// for authentication, and $transaction for creating, adding and updating) are replaced by in-memory stand-ins that follow Prisma's
+// for authentication, and $transaction for creating, adding, updating and deleting) are replaced by in-memory stand-ins that follow Prisma's
 // documented semantics, so no database is needed and nothing is written anywhere.
 // Run: node --test test/rentals.test.js
 import './support/offline-database.js'; // must stay first: keeps Prisma away from the shared database
@@ -178,7 +178,7 @@ async function fakeUserFindUnique(args) {
 // ---------- in-memory interactive transaction ----------
 // Like Prisma's $transaction(fn): fn gets a client whose writes only become visible (in `rows`) if fn resolves.
 // If fn throws, everything it wrote is discarded and the error is passed on. The tx client has only the methods
-// the create, add-assets and update-asset flows should use, so any other call fails the test.
+// the create, add, update and delete flows should use, so any other call fails the test.
 let transactionCalls = 0;
 let txLog = [];
 let lastCreateData = null;
@@ -187,6 +187,9 @@ let failTransactionStartWith = null;
 let failAssetsWith = null;
 let lastUpdateArgs = null;
 let failAssetUpdateWith = null;
+let failAssetDeleteWith = null;
+// in-memory rental_bookings: { id, rentalListingId, rentalAssetId, status }
+let bookings = [];
 let nextListingId = 1000;
 let nextAssetId = 9000;
 const NOW = new Date('2026-12-05T09:00:00.000Z');
@@ -195,7 +198,14 @@ async function fakeTransaction(fn) {
   transactionCalls++;
   if (failTransactionStartWith) throw failTransactionStartWith;
   const staged = [...rows];
+  let stagedBookings = bookings;
   const tx = {
+    rentalBooking: {
+      async count({ where }) {
+        txLog.push('rentalBooking.count');
+        return stagedBookings.filter((booking) => booking.rentalAssetId === where.rentalAssetId).length;
+      },
+    },
     category: {
       async findUnique({ where, select }) {
         txLog.push('category.findUnique');
@@ -285,10 +295,28 @@ async function fakeTransaction(fn) {
         staged[index] = { ...staged[index], assets: staged[index].assets.map((a) => (a.id === where.id ? updated : a)) };
         return pick(updated, select);
       },
+      async count({ where }) {
+        txLog.push('rentalAsset.count');
+        return staged.find((r) => r.id === where.rentalListingId)?.assets.length ?? 0;
+      },
+      // where: { id }; removes the asset and, like the schema's onDelete: SetNull, unlinks its bookings
+      async delete({ where, select }) {
+        txLog.push('rentalAsset.delete');
+        if (failAssetDeleteWith) throw failAssetDeleteWith;
+        const index = staged.findIndex((r) => r.assets.some((a) => a.id === where.id));
+        if (index === -1) {
+          throw new Prisma.PrismaClientKnownRequestError('Record to delete does not exist.', { code: 'P2025', clientVersion: '6.0.0' });
+        }
+        const removed = staged[index].assets.find((a) => a.id === where.id);
+        staged[index] = { ...staged[index], assets: staged[index].assets.filter((a) => a.id !== where.id) };
+        stagedBookings = stagedBookings.map((b) => (b.rentalAssetId === where.id ? { ...b, rentalAssetId: null } : b));
+        return pick(removed, select);
+      },
     },
   };
   const result = await fn(tx); // throws -> staged writes are dropped
   rows = staged; // commit
+  bookings = stagedBookings;
   return result;
 }
 
@@ -337,6 +365,8 @@ beforeEach(() => {
   failAssetsWith = null;
   lastUpdateArgs = null;
   failAssetUpdateWith = null;
+  failAssetDeleteWith = null;
+  bookings = [];
   nextListingId = 1000;
   nextAssetId = 9000;
   console.error = originalConsoleError;
@@ -1930,6 +1960,279 @@ describe('PATCH /api/rentals/:id/assets/:assetId', () => {
     assert.equal(added.status, 201);
 
     const created = await send('/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+});
+
+describe('DELETE /api/rentals/:id/assets/:assetId', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const remove = async (rentalId, assetId, { token = tokenFor(1) } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/assets/${assetId}`, {
+      method: 'DELETE',
+      headers: { ...(token && { Authorization: `Bearer ${token}` }) },
+    });
+    return { response, body: await response.json() };
+  };
+  const assetIdsOf = (rentalId) => rows.find((row) => row.id === rentalId).assets.map((asset) => asset.id).sort((a, b) => a - b);
+
+  // Listing 12 (provider 7): assets 501, 502, 503. Listing 13 (provider 7): asset 601 only.
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(13, {
+        assets: [{ id: 601, rentalListingId: 13, assetIdentifier: 'Scooter A', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] }],
+      }),
+    ];
+  });
+
+  // Every asset is still there, and (when the request failed early) the database was never asked
+  const assertNothingDeleted = ({ transactionStarted = false } = {}) => {
+    assert.deepEqual(assetIdsOf(12), [501, 502, 503], 'listing 12 assets unchanged');
+    assert.deepEqual(assetIdsOf(13), [601], 'listing 13 assets unchanged');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalAsset.delete') || failAssetDeleteWith, 'no delete written');
+  };
+
+  // ---------- success ----------
+  test('deletes the asset: 200 with the deleted asset', async () => {
+    const { response, body } = await remove(12, 502);
+    assert.equal(response.status, 200);
+    assert.deepEqual(body, {
+      status: 'success',
+      message: 'Asset deleted successfully.',
+      data: {
+        rentalId: 12,
+        asset: { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: '2026-11-02T10:00:00.000Z' },
+      },
+    });
+  });
+
+  test('deletes only the requested asset; other assets and listings are untouched', async () => {
+    await remove(12, 502);
+    assert.deepEqual(assetIdsOf(12), [501, 503]);
+    assert.deepEqual(assetIdsOf(13), [601]);
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data.assets.map((asset) => asset.assetIdentifier), ['Bike 01', 'Bike 03']);
+  });
+
+  test('steps run in one transaction: find listing, find asset, check bookings, count assets, delete', async () => {
+    await remove(12, 501);
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalBooking.count', 'rentalAsset.count', 'rentalAsset.delete']);
+  });
+
+  test('deleting the same asset twice gives 404 the second time', async () => {
+    assert.equal((await remove(12, 501)).response.status, 200);
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 501 was not found in rental 12.' });
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('assets can be deleted one by one until one is left', async () => {
+    assert.equal((await remove(12, 501)).response.status, 200);
+    assert.equal((await remove(12, 503)).response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502]);
+    assert.equal((await remove(12, 502)).response.status, 409);
+    assert.deepEqual(assetIdsOf(12), [502]);
+  });
+
+  test('the owner can delete an asset of an INACTIVE listing', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('a request body is ignored', async () => {
+    const response = await fetch(`${baseUrl}/api/rentals/12/assets/501`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+      body: JSON.stringify({ id: 502, rentalListingId: 13 }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+    assert.deepEqual(assetIdsOf(13), [601]);
+  });
+
+  test('bookings of other assets do not block the delete and are left untouched', async () => {
+    bookings = [{ id: 70, rentalListingId: 12, rentalAssetId: 502, status: 'ACCEPTED' }];
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 200);
+    assert.deepEqual(bookings, [{ id: 70, rentalListingId: 12, rentalAssetId: 502, status: 'ACCEPTED' }]);
+  });
+
+  // ---------- refused deletes ----------
+  for (const status of ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED', 'COMPLETED']) {
+    test(`409 when the asset has a ${status} booking; the asset and booking are kept`, async () => {
+      bookings = [{ id: 70, rentalListingId: 12, rentalAssetId: 501, status }];
+      const { response, body } = await remove(12, 501);
+      assert.equal(response.status, 409);
+      assert.deepEqual(body, {
+        status: 'error',
+        message: 'This asset has bookings and cannot be deleted. Set its status to RETIRED to stop it being rented.',
+      });
+      assertNothingDeleted({ transactionStarted: true });
+      assert.deepEqual(bookings, [{ id: 70, rentalListingId: 12, rentalAssetId: 501, status }], 'booking still linked to the asset');
+      assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalBooking.count']);
+    });
+  }
+
+  test("409 when deleting the listing's only asset; it is kept", async () => {
+    const { response, body } = await remove(13, 601);
+    assert.equal(response.status, 409);
+    assert.deepEqual(body, {
+      status: 'error',
+      message: "A rental listing must keep at least one physical asset. Set this asset's status to RETIRED instead.",
+    });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  test('the booking check comes before the last-asset check', async () => {
+    bookings = [{ id: 71, rentalListingId: 13, rentalAssetId: 601, status: 'COMPLETED' }];
+    const { body } = await remove(13, 601);
+    assert.match(body.message, /has bookings/);
+  });
+
+  // ---------- invalid ids ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '2147483648']) {
+    test(`400 for rental id ${badId}, before any database access`, async () => {
+      const { response, body } = await remove(badId, 501);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingDeleted();
+    });
+    test(`400 for asset id ${badId}, before any database access`, async () => {
+      const { response, body } = await remove(12, badId);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Asset ID must be a valid positive integer.' });
+      assertNothingDeleted();
+    });
+  }
+
+  // ---------- missing listing or asset ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await remove(999, 501);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingDeleted({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  test('404 when the asset does not exist', async () => {
+    const { response, body } = await remove(12, 999);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 999 was not found in rental 12.' });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  test('404 when the asset belongs to another listing; it is not deleted', async () => {
+    const { response, body } = await remove(12, 601);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 601 was not found in rental 12.' });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  // ---------- authentication and ownership ----------
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is deleted`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await remove(12, 501, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingDeleted();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the ids', async () => {
+    for (const [rentalId, assetId] of [[12, 501], ['abc', 'xyz']]) {
+      const { response, body } = await remove(rentalId, assetId, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to manage rental assets.' });
+    }
+    assertNothingDeleted();
+  });
+
+  test("403 when another provider tries to delete the listing's asset; nothing is deleted", async () => {
+    const { response, body } = await remove(12, 501, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only delete assets of your own rental listings.' });
+    assertNothingDeleted({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the delete fails: the asset is kept, and the next request works', async () => {
+    console.error = () => {};
+    failAssetDeleteWith = new Error('connection lost mid-delete');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while deleting the rental asset' });
+    assert.ok(txLog.includes('rentalAsset.delete'), 'the delete was attempted');
+    assertNothingDeleted({ transactionStarted: true });
+
+    failAssetDeleteWith = null;
+    assert.equal((await remove(12, 501)).response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private or internal fields', async () => {
+    const { body } = await remove(12, 501);
+    const text = JSON.stringify(body);
+    for (const secret of ['"rentalListingId"', '"bookings"', '"providerId"', 'passwordHash', 'provider@campus.ac.lk', 'student-id.pdf', 'internal admin note']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('every other rental endpoint keeps working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (method, path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        body: JSON.stringify(body),
+      });
+    assert.equal((await send('POST', '/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] })).status, 201);
+    assert.equal((await send('PATCH', '/api/rentals/12/assets/501', { status: 'MAINTENANCE' })).status, 200);
+    const created = await send('POST', '/api/rentals', {
       title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
       assets: [{ assetIdentifier: 'Bike 01' }],
     });

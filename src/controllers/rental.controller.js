@@ -304,6 +304,74 @@ class RentalController {
       });
     }
   }
+
+  /**
+   * Handle deleting one physical asset of a provider's rental listing
+   * DELETE /api/rentals/:id/assets/:assetId (authenticated)
+   */
+  async deleteRentalAsset(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage rental assets.',
+        });
+      }
+
+      const rentalId = parseRentalIdParam(req.params.id);
+      if (rentalId === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const assetId = parseRentalIdParam(req.params.assetId);
+      if (assetId === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Asset ID must be a valid positive integer.',
+        });
+      }
+
+      const asset = await rentalService.deleteAsset(providerId, rentalId, assetId);
+
+      return res.status(200).json({
+        status: 'success',
+        message: 'Asset deleted successfully.',
+        data: { rentalId, asset },
+      });
+    } catch (error) {
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to delete rental asset:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while deleting the rental asset',
+      });
+    }
+  }
 }
 
 export default new RentalController();
