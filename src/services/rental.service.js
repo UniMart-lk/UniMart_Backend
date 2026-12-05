@@ -343,6 +343,36 @@ export function validateUpdateRentalInput(body) {
   return { listing, vehicle, equipment };
 }
 
+// Pickup location fields; they live on the listing's vehicle details (name + coordinates) or equipment details (name only)
+const LOCATION_FIELDS = ['pickupLocationName', 'latitude', 'longitude'];
+
+/**
+ * Validate and normalise a pickup location update body (partial: only the fields sent are changed)
+ * Uses the same rules as rental creation. Every location column is required in the schema, so null is rejected.
+ * @param {*} body - parsed JSON body
+ * @returns {Object} only the fields to change; coordinates as 7-decimal text, e.g. { latitude: '6.7146683' }
+ * @throws {RentalValidationError} with a user-facing message
+ */
+export function validateUpdateLocationInput(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RentalValidationError('Request body must be a JSON object.');
+  }
+
+  const changes = {};
+  if (body.pickupLocationName !== undefined) changes.pickupLocationName = pickupLocation(body.pickupLocationName);
+  if (body.latitude !== undefined) changes.latitude = coordinate(body.latitude, 'Latitude', 90);
+  if (body.longitude !== undefined) changes.longitude = coordinate(body.longitude, 'Longitude', 180);
+
+  if (Object.keys(changes).length === 0) {
+    throw new RentalValidationError(`Provide at least one field to update: ${LOCATION_FIELDS.join(', ')}.`);
+  }
+  // Same rule as create; a pair that only becomes 0,0 together with a stored coordinate is checked in updateLocation
+  if (Number(changes.latitude) === 0 && Number(changes.longitude) === 0) {
+    throw new RentalValidationError('Pickup location coordinates are required.');
+  }
+  return changes;
+}
+
 // Fields an asset update may change; anything else in the body (id, rentalListingId, createdAt, ...) is ignored
 const UPDATABLE_ASSET_FIELDS = ['assetIdentifier', 'status', 'notes'];
 
@@ -571,6 +601,62 @@ class RentalService {
           ...(changes.vehicle && { vehicleDetail: { update: changes.vehicle } }),
           ...(changes.equipment && { equipmentDetail: { update: changes.equipment } }),
         },
+        select: rentalDetailSelect,
+      });
+
+      return toDetailItem(updated);
+    });
+  }
+
+  /**
+   * Change the pickup location (name and/or map coordinates) of a rental listing owned by the provider
+   * VEHICLE listings keep a name and coordinates, EQUIPMENT listings only a name, OTHER listings have no location.
+   * Nothing else about the listing (information, assets, images) is changed.
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {Object} changes - output of validateUpdateLocationInput
+   * @returns {Object} the updated rental, in the same shape as getRentalById
+   * @throws {RentalNotFoundError} when the listing does not exist
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalValidationError} when the listing cannot hold the fields sent, or the coordinates would become 0,0
+   * @throws {RentalConflictError} when the listing has no location details row to update
+   */
+  async updateLocation(providerId, rentalId, changes) {
+    // One interactive transaction: the checks and the update see the same data, and a failure changes nothing
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only update your own rental listings.');
+
+      if (listing.itemType === 'OTHER') {
+        throw new RentalValidationError('This listing has no pickup location to update.');
+      }
+      const changesCoordinates = changes.latitude !== undefined || changes.longitude !== undefined;
+      if (listing.itemType === 'EQUIPMENT' && changesCoordinates) {
+        throw new RentalValidationError('Equipment listings have no map coordinates; only pickupLocationName can be updated.');
+      }
+
+      const relation = listing.itemType === 'VEHICLE' ? 'vehicleDetail' : 'equipmentDetail';
+      const current = await tx.rentalListing.findUnique({
+        where: { id: listing.id },
+        select: {
+          [relation]: { select: relation === 'vehicleDetail' ? { latitude: true, longitude: true } : { pickupLocationName: true } },
+        },
+      });
+      if (!current?.[relation]) {
+        throw new RentalConflictError('This listing has no pickup location details to update.');
+      }
+
+      // A partial change keeps the other coordinate, so check the pair the listing will end up with (same rule as create)
+      if (changesCoordinates) {
+        const latitude = Number(changes.latitude ?? current.vehicleDetail.latitude);
+        const longitude = Number(changes.longitude ?? current.vehicleDetail.longitude);
+        if (latitude === 0 && longitude === 0) {
+          throw new RentalValidationError('Pickup location coordinates are required.');
+        }
+      }
+
+      const updated = await tx.rentalListing.update({
+        where: { id: listing.id },
+        data: { [relation]: { update: changes } },
         select: rentalDetailSelect,
       });
 

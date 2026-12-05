@@ -1,5 +1,6 @@
 // Integration tests for GET /api/rentals (UNI-307 rental feed), GET /api/rentals/:id (rental details),
 // POST /api/rentals (create a listing with its physical assets), PATCH /api/rentals/:id (update a listing),
+// PATCH /api/rentals/:id/location (update the pickup location),
 // POST /api/rentals/:id/assets (add assets to a listing), PATCH /api/rentals/:id/assets/:assetId (update one asset)
 // and DELETE /api/rentals/:id/assets/:assetId (delete one asset).
 // Runs the real Express app; the Prisma calls these routes make (rentalListing.findMany / findFirst, user.findUnique
@@ -2658,5 +2659,387 @@ describe('PATCH /api/rentals/:id', () => {
       assets: [{ assetIdentifier: 'Bike 01' }],
     });
     assert.equal(created.status, 201);
+  });
+});
+
+describe('PATCH /api/rentals/:id/location', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const patchLocation = async (rentalId, body, { token = tokenFor(1), raw } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: raw ?? JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+  const rowOf = (id) => rows.find((row) => row.id === id);
+
+  // 12: VEHICLE at Main Gate (6.9022, 79.8612); 14: EQUIPMENT at Hostel B; 15: OTHER (no location). All provider 7.
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(14, {
+        itemType: 'EQUIPMENT',
+        vehicleDetail: null,
+        equipmentDetail: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+      }),
+      detailListing(15, { itemType: 'OTHER', vehicleDetail: null }),
+    ];
+  });
+
+  // Every listing is exactly as it was (compared as JSON: Prisma Decimals cannot be structuredClone'd),
+  // and (when the request failed early) the database was never asked
+  let snapshot;
+  beforeEach(() => {
+    snapshot = JSON.stringify(rows);
+  });
+  const assertNothingUpdated = ({ transactionStarted = false } = {}) => {
+    assert.equal(JSON.stringify(rows), snapshot, 'no listing changed');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalListing.update') || failListingUpdateWith, 'no update written');
+  };
+
+  // ---------- successful updates ----------
+  test('full update of a vehicle listing: 200 with the listing in the GET /api/rentals/:id shape', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { response, body } = await patchLocation(12, {
+      pickupLocationName: '  Sabaragamuwa Uni Main Gate  ',
+      latitude: 6.7146683,
+      longitude: 80.7871215,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(body.status, 'success');
+    assert.equal(body.message, 'Pickup location updated successfully.');
+    assert.deepEqual(body.data, {
+      ...before,
+      updatedAt: '2026-12-05T09:00:00.000Z',
+      vehicle: { ...before.vehicle, pickupLocationName: 'Sabaragamuwa Uni Main Gate', latitude: 6.7146683, longitude: 80.7871215 },
+    });
+    assert.deepEqual(lastListingUpdateArgs, {
+      where: { id: 12 },
+      data: { vehicleDetail: { update: { pickupLocationName: 'Sabaragamuwa Uni Main Gate', latitude: '6.7146683', longitude: '80.7871215' } } },
+    });
+  });
+
+  test('the change is stored: GET /api/rentals/:id returns exactly the updated listing', async () => {
+    const updated = (await patchLocation(12, { latitude: 7.2906, longitude: 80.6337 })).body.data;
+    assert.deepEqual((await get('/api/rentals/12')).body.data, updated);
+  });
+
+  test('steps run in one transaction: find listing, read current location, update', async () => {
+    await patchLocation(12, { latitude: 7.2906 });
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalListing.findUnique', 'rentalListing.update']);
+  });
+
+  test('partial update: only the name; coordinates are preserved', async () => {
+    const { response, body } = await patchLocation(12, { pickupLocationName: 'Library entrance' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { pickupLocationName: 'Library entrance' } } });
+    assert.deepEqual(
+      { name: body.data.vehicle.pickupLocationName, lat: body.data.vehicle.latitude, lng: body.data.vehicle.longitude },
+      { name: 'Library entrance', lat: 6.9022, lng: 79.8612 }
+    );
+  });
+
+  test('partial update: only the latitude; the name and longitude are preserved', async () => {
+    const { response, body } = await patchLocation(12, { latitude: 7.5 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { latitude: '7.5000000' } } });
+    assert.deepEqual(
+      { name: body.data.vehicle.pickupLocationName, lat: body.data.vehicle.latitude, lng: body.data.vehicle.longitude },
+      { name: 'Main Gate', lat: 7.5, lng: 79.8612 }
+    );
+  });
+
+  test('partial update: only the longitude; the name and latitude are preserved', async () => {
+    const { response, body } = await patchLocation(12, { longitude: 81.25 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { longitude: '81.2500000' } } });
+    assert.equal(body.data.vehicle.latitude, 6.9022);
+    assert.equal(body.data.vehicle.longitude, 81.25);
+  });
+
+  test('coordinates are stored to 7 decimal places', async () => {
+    const { body } = await patchLocation(12, { latitude: 6.123456789, longitude: -0.000000049 });
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { latitude: '6.1234568', longitude: '-0.0000000' } } });
+    assert.equal(body.data.vehicle.latitude, 6.1234568);
+  });
+
+  test('an EQUIPMENT listing can update its pickup location name', async () => {
+    const { response, body } = await patchLocation(14, { pickupLocationName: 'Sports complex' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { equipmentDetail: { update: { pickupLocationName: 'Sports complex' } } });
+    assert.deepEqual(body.data.equipment, { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Sports complex' });
+  });
+
+  test('the owner can update the location of an INACTIVE listing; it stays INACTIVE', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 200);
+    assert.equal(body.data.status, 'INACTIVE');
+  });
+
+  test('a 255-character name is accepted (an emoji counts as one character)', async () => {
+    const { response } = await patchLocation(12, { pickupLocationName: '📍'.repeat(255) });
+    assert.equal(response.status, 200);
+  });
+
+  // ---------- boundaries ----------
+  for (const [latitude, longitude] of [[90, 180], [-90, -180], [90, -180], [-90, 180], [0, 1], [1, 0], [0.0000001, 0]]) {
+    test(`accepts latitude ${latitude} and longitude ${longitude}`, async () => {
+      const { response, body } = await patchLocation(12, { latitude, longitude });
+      assert.equal(response.status, 200);
+      assert.equal(body.data.vehicle.latitude, latitude);
+      assert.equal(body.data.vehicle.longitude, longitude);
+    });
+  }
+
+  // ---------- preservation of everything else ----------
+  test('assets, images, listing information and vehicle details are preserved', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { body } = await patchLocation(12, { pickupLocationName: 'New place', latitude: 7.1, longitude: 80.2 });
+    const { vehicle, updatedAt, ...rest } = body.data;
+    const { vehicle: beforeVehicle, updatedAt: beforeUpdatedAt, ...beforeRest } = before;
+    assert.deepEqual(rest, beforeRest, 'everything outside the pickup location is unchanged');
+    assert.deepEqual(
+      { vehicleType: vehicle.vehicleType, makeModel: vehicle.makeModel, specifications: vehicle.specifications },
+      { vehicleType: beforeVehicle.vehicleType, makeModel: beforeVehicle.makeModel, specifications: beforeVehicle.specifications }
+    );
+    assert.equal(JSON.stringify(rowOf(12).assets), JSON.stringify(JSON.parse(snapshot).find((row) => row.id === 12).assets));
+    assert.equal(JSON.stringify(rowOf(14)), JSON.stringify(JSON.parse(snapshot).find((row) => row.id === 14)));
+  });
+
+  test('listing fields, details, assets and protected fields sent in the body are ignored', async () => {
+    const { response, body } = await patchLocation(12, {
+      latitude: 7.25,
+      id: 99, providerId: 8, status: 'DEACTIVATED', itemType: 'OTHER', title: 'Changed', rentalPrice: 1,
+      vehicleType: 'CAR', makeModel: 'Changed', assets: [], images: [], createdAt: '2030-01-01T00:00:00.000Z',
+      vehicle: { pickupLocationName: 'Nested is ignored' },
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs, { where: { id: 12 }, data: { vehicleDetail: { update: { latitude: '7.2500000' } } } });
+    assert.equal(body.data.id, 12);
+    assert.equal(body.data.title, 'Rental 12');
+    assert.equal(body.data.status, 'ACTIVE');
+    assert.equal(body.data.rentalPrice, 1500);
+    assert.equal(body.data.vehicle.makeModel, 'Honda Dio');
+    assert.equal(body.data.vehicle.pickupLocationName, 'Main Gate');
+    assert.equal(body.data.assets.length, 3);
+  });
+
+  // ---------- invalid coordinates and names (rejected before any database access) ----------
+  const LAT_RULE = 'Latitude must be a number between -90 and 90.';
+  const LNG_RULE = 'Longitude must be a number between -180 and 180.';
+  const NO_FIELDS = 'Provide at least one field to update: pickupLocationName, latitude, longitude.';
+  const invalidBodies = [
+    ['latitude above 90', { latitude: 90.0000001 }, LAT_RULE],
+    ['latitude below -90', { latitude: -91 }, LAT_RULE],
+    ['longitude above 180', { longitude: 180.5 }, LNG_RULE],
+    ['longitude below -180', { longitude: -181 }, LNG_RULE],
+    ['latitude as text', { latitude: '6.9' }, LAT_RULE],
+    ['longitude as text', { longitude: '79.8' }, LNG_RULE],
+    ['latitude null', { latitude: null }, LAT_RULE],
+    ['longitude null', { longitude: null }, LNG_RULE],
+    ['latitude true', { latitude: true }, LAT_RULE],
+    ['latitude an object', { latitude: { value: 6.9 } }, LAT_RULE],
+    ['latitude an array', { latitude: [6.9] }, LAT_RULE],
+    ['both coordinates 0', { latitude: 0, longitude: 0 }, 'Pickup location coordinates are required.'],
+    ['valid latitude, invalid longitude', { latitude: 7, longitude: 200 }, LNG_RULE],
+    ['name null', { pickupLocationName: null }, 'Pickup location name is required.'],
+    ['name empty', { pickupLocationName: '' }, 'Pickup location name is required.'],
+    ['name blank', { pickupLocationName: '    ' }, 'Pickup location name is required.'],
+    ['name not text', { pickupLocationName: 42 }, 'Pickup location name is required.'],
+    ['name too long', { pickupLocationName: 'n'.repeat(256) }, 'Pickup location name must be 255 characters or fewer.'],
+    ['valid coordinates, invalid name', { pickupLocationName: '', latitude: 7, longitude: 80 }, 'Pickup location name is required.'],
+    ['body empty', {}, NO_FIELDS],
+    ['only unrelated fields', { title: 'x', status: 'INACTIVE' }, NO_FIELDS],
+    ['only nested vehicle location', { vehicle: { latitude: 7, longitude: 80 } }, NO_FIELDS],
+    ['body is an array', [{ latitude: 7 }], 'Request body must be a JSON object.'],
+  ];
+  for (const [name, requestBody, message] of invalidBodies) {
+    test(`400 when ${name}, before any database access`, async () => {
+      const { response, body } = await patchLocation(12, requestBody);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingUpdated();
+    });
+  }
+
+  for (const value of ['Infinity', 'NaN', '1e999']) {
+    test(`400 when latitude is ${value} in the raw JSON`, async () => {
+      const raw = value === '1e999' ? '{"latitude": 1e999}' : JSON.stringify({ latitude: value });
+      const { response, body } = await patchLocation(12, null, { raw });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: LAT_RULE });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- rules checked inside the transaction ----------
+  test('400 when one coordinate is changed to 0 while the other is already 0', async () => {
+    rows = [detailListing(12, { vehicleDetail: { ...detailListing(12).vehicleDetail, latitude: new Prisma.Decimal('0.0000000'), longitude: new Prisma.Decimal('79.8612000') } })];
+    snapshot = JSON.stringify(rows);
+    const { response, body } = await patchLocation(12, { longitude: 0 });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'Pickup location coordinates are required.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('400 when sending coordinates for an EQUIPMENT listing', async () => {
+    const { response, body } = await patchLocation(14, { pickupLocationName: 'Gym', latitude: 7, longitude: 80 });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'Equipment listings have no map coordinates; only pickupLocationName can be updated.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('400 for an OTHER listing, which has no pickup location', async () => {
+    const { response, body } = await patchLocation(15, { pickupLocationName: 'Somewhere' });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'This listing has no pickup location to update.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('409 when a VEHICLE listing has no vehicle details row; nothing changes', async () => {
+    rows = [detailListing(12, { vehicleDetail: null })];
+    snapshot = JSON.stringify(rows);
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 409);
+    assert.deepEqual(body, { status: 'error', message: 'This listing has no pickup location details to update.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  // ---------- invalid rental id ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '%20', '2147483648']) {
+    test(`400 for rental id ${JSON.stringify(badId)}, before any database access`, async () => {
+      const { response, body } = await patchLocation(badId, { latitude: 7 });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- missing listing, authentication and ownership ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await patchLocation(999, { latitude: 7 });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is updated`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await patchLocation(12, { latitude: 7 }, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingUpdated();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the id and body', async () => {
+    for (const [rentalId, requestBody] of [[12, { latitude: 7 }], ['abc', {}]]) {
+      const { response, body } = await patchLocation(rentalId, requestBody, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to update rental listings.' });
+    }
+    assertNothingUpdated();
+  });
+
+  test("403 when another provider tries to move the listing's location; nothing is updated", async () => {
+    const { response, body } = await patchLocation(12, { latitude: 7 }, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only update your own rental listings.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the update fails: nothing changes, and the next request works', async () => {
+    console.error = () => {};
+    failListingUpdateWith = new Error('connection lost mid-update');
+    const { response, body } = await patchLocation(12, { pickupLocationName: 'Library', latitude: 7, longitude: 80 });
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while updating the pickup location' });
+    assert.ok(txLog.includes('rentalListing.update'), 'the update was attempted');
+    assertNothingUpdated({ transactionStarted: true });
+
+    failListingUpdateWith = null;
+    const retry = await patchLocation(12, { pickupLocationName: 'Library', latitude: 7, longitude: 80 });
+    assert.equal(retry.response.status, 200);
+    assert.equal(rowOf(12).vehicleDetail.pickupLocationName, 'Library');
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private provider or account data', async () => {
+    const { body } = await patchLocation(12, { latitude: 7 });
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('every other rental endpoint keeps working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (method, path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        ...(body && { body: JSON.stringify(body) }),
+      });
+    assert.equal((await send('PATCH', '/api/rentals/12', { title: 'Still works' })).status, 200);
+    assert.equal((await send('POST', '/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] })).status, 201);
+    assert.equal((await send('PATCH', '/api/rentals/12/assets/501', { status: 'MAINTENANCE' })).status, 200);
+    assert.equal((await send('DELETE', '/api/rentals/12/assets/502')).status, 200);
+    const created = await send('POST', '/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+
+  test('PATCH /api/rentals/:id still cannot change the pickup location', async () => {
+    const { response } = await fetch(`${baseUrl}/api/rentals/12`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+      body: JSON.stringify({ title: 'x', vehicle: { latitude: 1, longitude: 1 } }),
+    }).then(async (r) => ({ response: r }));
+    assert.equal(response.status, 200);
+    assert.equal(rowOf(12).vehicleDetail.latitude.toString(), '6.9022');
   });
 });
