@@ -32,6 +32,11 @@ const PAST_START_MESSAGE = 'Start date cannot be in the past.'; // booking creat
 // 2026-10-01, or a full ISO 8601 date-time with a time zone (2026-10-01T09:00:00Z / +05:30), as the app sends bookings
 const DATE_ONLY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+// Keyword search (q): at most this many characters and words; every word must match some searchable field
+export const KEYWORD_MAX_LENGTH = 100;
+export const KEYWORD_MAX_TERMS = 5;
+// Enum labels are matched only for words of at least this length (so "a" does not match "camping")
+const ENUM_MATCH_MIN_LENGTH = 3;
 // Plain decimal numbers only: Number() alone would accept '', ' ', '0x10', '1e3' or 'Infinity'
 const NUMBER_PATTERN = /^-?\d+(\.\d+)?$/;
 
@@ -253,6 +258,21 @@ export function validateSearchQuery(query = {}, now = new Date()) {
     options.order = order;
   }
 
+  // Keyword: trimmed; empty or whitespace-only behaves as if q was not given
+  const keyword = single(query, 'q');
+  if (keyword !== undefined) {
+    if (Array.from(keyword).length > KEYWORD_MAX_LENGTH) {
+      throw new RentalValidationError(`q must be ${KEYWORD_MAX_LENGTH} characters or fewer.`);
+    }
+    const terms = toKeywordTerms(keyword);
+    if (terms.length > KEYWORD_MAX_TERMS) {
+      throw new RentalValidationError(`q can have at most ${KEYWORD_MAX_TERMS} words.`);
+    }
+    if (terms.length > 0) {
+      options.keyword = { text: keyword, terms };
+    }
+  }
+
   const pageText = single(query, 'page');
   const limitText = single(query, 'limit');
   if (pageText !== undefined) options.page = parseWholeNumber(pageText, 'page', 1, MAX_PAGE);
@@ -270,6 +290,67 @@ export function bookableAssetWhere(dateRange) {
   return {
     status: 'AVAILABLE',
     ...(dateRange && { bookings: { none: blockingBookingWhere(dateRange) } }),
+  };
+}
+
+// ---------- keyword search ----------
+
+/**
+ * Words of a keyword, for matching. LIKE wildcards (% and _) and backslashes are removed, so a keyword can never
+ * widen the match beyond its own text; duplicates are dropped (case-insensitively).
+ * @param {string} keyword - trimmed q
+ * @returns {string[]}
+ */
+export function toKeywordTerms(keyword) {
+  const seen = new Set();
+  return keyword
+    .replace(/[%_\\]/g, ' ')
+    .split(/\s+/)
+    .filter((term) => {
+      const key = term.toLowerCase();
+      if (!term || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+// Readable label of an enum value: THREE_WHEELER -> "three wheeler"
+const enumLabel = (value) => value.toLowerCase().replace(/_/g, ' ');
+
+/**
+ * Enum values a keyword word refers to: the label contains the word ("motor" -> MOTORCYCLE), or the word starts with
+ * the label (plurals: "cars" -> CAR, "motorcycles" -> MOTORCYCLE). Hyphens count as spaces ("three-wheeler").
+ * @returns {string[]} matching enum values (may be empty)
+ */
+export function matchEnumValues(term, values) {
+  const word = term.toLowerCase().replace(/-/g, ' ');
+  if (Array.from(word).length < ENUM_MATCH_MIN_LENGTH) return [];
+  return values.filter((value) => {
+    const label = enumLabel(value);
+    return label.includes(word) || word.startsWith(label);
+  });
+}
+
+/**
+ * Prisma filter for one keyword word: it must appear in at least one searchable field. Text fields use contains,
+ * which is case-insensitive here because every table uses the utf8mb4_unicode_ci collation (Prisma's
+ * mode: 'insensitive' is not available for MySQL).
+ */
+export function keywordTermWhere(term) {
+  const contains = { contains: term };
+  const vehicleTypes = matchEnumValues(term, VEHICLE_TYPES);
+  const equipmentTypes = matchEnumValues(term, EQUIPMENT_TYPES);
+  return {
+    OR: [
+      { title: contains },
+      { description: contains },
+      { category: { is: { name: contains } } },
+      { vehicleDetail: { is: { makeModel: contains } } },
+      { vehicleDetail: { is: { specifications: contains } } },
+      { equipmentDetail: { is: { specifications: contains } } },
+      ...(vehicleTypes.length > 0 ? [{ vehicleDetail: { is: { vehicleType: { in: vehicleTypes } } } }] : []),
+      ...(equipmentTypes.length > 0 ? [{ equipmentDetail: { is: { equipmentType: { in: equipmentTypes } } } }] : []),
+    ],
   };
 }
 
@@ -313,6 +394,11 @@ export function buildSearchWhere(options) {
   // minRating 0 means no rating filter.
   if (options.minRating) {
     where.provider = { is: { totalReviews: { gt: 0 }, overallRating: { gte: String(options.minRating) } } };
+  }
+  // Keyword: a filter combined with everything above (status, availability and the other filters still apply);
+  // it does not change ranking
+  if (options.keyword) {
+    where.AND = options.keyword.terms.map(keywordTermWhere);
   }
   return where;
 }
@@ -532,6 +618,7 @@ class RentalSearchService {
       },
       // The period actually checked (a date-only start for an earlier time is moved to now), or null when no dates
       // were given: availability is then the current asset status
+      q: options.keyword?.text ?? null,
       dateRange: options.dateRange
         ? {
             startDate: options.dateRange.startDate.toISOString(),

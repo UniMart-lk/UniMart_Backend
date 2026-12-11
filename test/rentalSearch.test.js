@@ -13,8 +13,11 @@ import {
   AVAILABILITY_CAP,
   BLOCKING_BOOKING_STATUSES,
   RANKING_WEIGHTS,
+  KEYWORD_MAX_LENGTH,
   PAST_START_GRACE_MS,
   distanceKm,
+  matchEnumValues,
+  toKeywordTerms,
   ratingScore,
   validateSearchQuery,
 } from '../src/services/rentalSearch.service.js';
@@ -123,9 +126,32 @@ function assetMatches(a, w = {}) {
   }
   return true;
 }
+// contains, case-insensitive like the utf8mb4_unicode_ci collation every table uses
+function textMatches(value, filter) {
+  unknown(filter, ['contains'], 'text');
+  return typeof value === 'string' && value.toLowerCase().includes(filter.contains.toLowerCase());
+}
+// vehicleDetail / equipmentDetail { is: { ... } }: enum equality or { in }, text { contains }
+function detailMatches(detail, is) {
+  if (!detail) return false;
+  unknown(is, ['vehicleType', 'equipmentType', 'makeModel', 'specifications'], 'detail');
+  return Object.entries(is).every(([field, f]) => {
+    if (field === 'vehicleType' || field === 'equipmentType') {
+      return typeof f === 'string' ? detail[field] === f : (unknown(f, ['in'], 'enum'), f.in.includes(detail[field]));
+    }
+    return textMatches(detail[field], f);
+  });
+}
 function listingMatches(r, w) {
-  unknown(w, ['status', 'itemType', 'categoryId', 'rentalPrice', 'vehicleDetail', 'equipmentDetail', 'provider', 'assets', 'bookings', 'id', 'OR'], 'listing');
+  unknown(w, ['status', 'itemType', 'categoryId', 'rentalPrice', 'vehicleDetail', 'equipmentDetail', 'provider', 'assets', 'bookings', 'id', 'OR', 'AND', 'title', 'description', 'category'], 'listing');
   if (w.OR && !w.OR.some((branch) => listingMatches(r, branch))) return false;
+  if (w.AND && !w.AND.every((part) => listingMatches(r, part))) return false;
+  if (w.title && !textMatches(r.title, w.title)) return false;
+  if (w.description && !textMatches(r.description, w.description)) return false;
+  if (w.category) {
+    unknown(w.category.is, ['name'], 'category');
+    if (!textMatches(r.category?.name, w.category.is.name)) return false;
+  }
   if (w.bookings) {
     unknown(w.bookings, ['none'], 'listing.bookings');
     if (r.bookings.some((b) => bookingMatches(b, w.bookings.none))) return false;
@@ -135,8 +161,8 @@ function listingMatches(r, w) {
   if (w.categoryId !== undefined && r.categoryId !== w.categoryId) return false;
   if (w.id && !cmp(r.id, w.id)) return false;
   if (w.rentalPrice && !cmp(r.rentalPrice, w.rentalPrice)) return false;
-  if (w.vehicleDetail && (!r.vehicleDetail || r.vehicleDetail.vehicleType !== w.vehicleDetail.is.vehicleType)) return false;
-  if (w.equipmentDetail && (!r.equipmentDetail || r.equipmentDetail.equipmentType !== w.equipmentDetail.is.equipmentType)) return false;
+  if (w.vehicleDetail && !detailMatches(r.vehicleDetail, w.vehicleDetail.is)) return false;
+  if (w.equipmentDetail && !detailMatches(r.equipmentDetail, w.equipmentDetail.is)) return false;
   if (w.provider) {
     const p = r.provider; const f = w.provider.is;
     unknown(f, ['totalReviews', 'overallRating'], 'provider');
@@ -859,6 +885,165 @@ describe('GET /api/rentals/search: date consistency (real clock)', () => {
     const { body } = await search();
     assert.equal(body.data.dateRange, null);
     assert.ok(body.data.rentals.every((r) => r.search.availabilityBasis === 'CURRENT_STATUS' && r.search.unitTracking));
+  });
+});
+
+// ================= keyword search (q) =================
+describe('GET /api/rentals/search: keyword search (q)', () => {
+  // A small catalogue with distinctive words in each searchable field
+  const withText = (row, { title, description, makeModel, specifications } = {}) => {
+    if (title) row.title = title;
+    if (description) row.description = description;
+    if (row.vehicleDetail) {
+      if (makeModel) row.vehicleDetail.makeModel = makeModel;
+      if (specifications !== undefined) row.vehicleDetail.specifications = specifications;
+    }
+    if (row.equipmentDetail && specifications !== undefined) row.equipmentDetail.specifications = specifications;
+    return row;
+  };
+  beforeEach(() => {
+    rows = [
+      withText(listing(30, { providerId: 1, price: '1500.00', vehicle: { type: 'MOTORCYCLE', ...COLOMBO }, assets: [asset(3001), asset(3002)] }), {
+        title: 'Scooter for daily trips', description: 'Helmet included', makeModel: 'Honda Dio 110cc', specifications: 'Automatic',
+      }),
+      withText(listing(31, { providerId: 2, price: '6000.00', vehicle: { type: 'CAR', ...KANDY }, assets: [asset(3101)] }), {
+        title: 'Toyota Vitz hatchback', description: 'Air conditioned, fuel not included', makeModel: 'Toyota Vitz', specifications: null,
+      }),
+      withText(listing(32, { providerId: 3, categoryId: 2, itemType: 'EQUIPMENT', price: '2500.00', equipment: { type: 'EVENT' }, assets: [asset(3201)] }), {
+        title: 'Epson projector', description: 'Full HD with HDMI cable', specifications: 'Brightness 3600 lumens',
+      }),
+      withText(listing(33, { providerId: 4, categoryId: 2, itemType: 'EQUIPMENT', price: '3500.00', equipment: { type: 'ACADEMIC' }, assets: [asset(3301)] }), {
+        title: 'DSLR kit for events', description: 'Canon camera with two lenses', specifications: '24 MP',
+      }),
+      withText(listing(34, { providerId: 1, categoryId: 2, itemType: 'EQUIPMENT', price: '900.00', equipment: { type: 'CAMPING' }, assets: [asset(3401)] }), {
+        title: '4-person tent', description: 'Waterproof, easy setup', specifications: null,
+      }),
+      withText(listing(35, { providerId: 4, price: '700.00', vehicle: { type: 'THREE_WHEELER', ...COLOMBO }, assets: [asset(3501)] }), {
+        title: 'Tuk tuk with driver option', description: 'Seats three', makeModel: 'Bajaj RE', specifications: null,
+      }),
+    ];
+  });
+  const q = async (keyword, params = {}) => sortedIds((await search({ q: keyword, ...params })).body);
+
+  test('matches the rental title', async () => assert.deepEqual(await q('hatchback'), [31]));
+  test('matches the description', async () => assert.deepEqual(await q('camera'), [33]));
+  test('matches the category name', async () => assert.deepEqual(await q('Equipment'), [32, 33, 34]));
+  test('matches vehicle make and model', async () => assert.deepEqual(await q('Honda'), [30]));
+  test('matches vehicle specifications', async () => assert.deepEqual(await q('automatic'), [30]));
+  test('matches the vehicle type by its label, singular or plural', async () => {
+    assert.deepEqual(await q('motorcycle'), [30]);
+    assert.deepEqual(await q('Motorcycles'), [30]);
+    assert.deepEqual(await q('three-wheeler'), [35]);
+    assert.deepEqual(await q('car'), [31]);
+  });
+  test('matches equipment information: specifications and equipment type label', async () => {
+    assert.deepEqual(await q('lumens'), [32]);
+    assert.deepEqual(await q('projector'), [32], 'title');
+    // "camping" is also in the category name "Event & Camping Equipment", so every equipment listing matches
+    assert.deepEqual(await q('camping'), [32, 33, 34], 'equipment type and category name');
+    assert.deepEqual(await q('academic'), [33]);
+  });
+  test('is case-insensitive', async () => {
+    assert.deepEqual(await q('HONDA'), [30]);
+    assert.deepEqual(await q('pRoJeCtOr'), [32]);
+  });
+  test('ignores leading and trailing whitespace', async () => {
+    assert.deepEqual(await q('   Honda   '), [30]);
+    const { body } = await search({ q: '  Honda ' });
+    assert.equal(body.data.q, 'Honda');
+  });
+  test('an empty or whitespace-only keyword behaves exactly like no keyword', async () => {
+    const plain = (await search()).body.data;
+    for (const keyword of ['', '   ']) {
+      calls = [];
+      const { body } = await search({ q: keyword });
+      assert.deepEqual(ids(body), ids({ data: plain }));
+      assert.equal(body.data.q, null);
+      assert.equal(calls[0].where.AND, undefined);
+    }
+  });
+  test('every word must match (in any field)', async () => {
+    assert.deepEqual(await q('Honda scooter'), [30], 'make in one field, word in the title');
+    assert.deepEqual(await q('Honda projector'), [], 'no listing has both');
+    assert.deepEqual(await q('canon lenses'), [33]);
+  });
+  test('no matching results: an empty page with real pagination', async () => {
+    const { response, body } = await search({ q: 'submarine' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.data.rentals, []);
+    assert.deepEqual(body.data.pagination, { page: 1, limit: 20, total: 0, totalPages: 1, hasNextPage: false });
+  });
+  test('combined with rental type', async () => {
+    assert.deepEqual(await q('projector', { type: 'EQUIPMENT' }), [32]);
+    assert.deepEqual(await q('projector', { type: 'VEHICLE' }), []);
+    assert.deepEqual(await q('included', { type: 'VEHICLE' }), [30, 31], 'description match, vehicles only');
+  });
+  test('combined with date availability: a fully booked match is still excluded', async () => {
+    assert.deepEqual(await q('Honda', range), [30]);
+    assetOf(30, 3001).bookings.push(booking('ACCEPTED', '2030-10-01T00:00:00Z', '2030-10-03T00:00:00Z'));
+    assert.deepEqual(await q('Honda', range), [30], 'one unit still free');
+    assetOf(30, 3002).bookings.push(booking('PENDING', '2030-10-02T00:00:00Z', '2030-10-04T00:00:00Z'));
+    assert.deepEqual(await q('Honda', range), []);
+  });
+  test('combined with listing status and bookable assets: an inactive or unbookable match stays hidden', async () => {
+    rowOf(31).status = 'INACTIVE';
+    assetOf(32, 3201).status = 'MAINTENANCE';
+    assert.deepEqual(await q('Toyota'), []);
+    assert.deepEqual(await q('Epson'), []);
+  });
+  test('combined with price range', async () => {
+    assert.deepEqual(await q('included', { maxPrice: '2000' }), [30]);
+    assert.deepEqual(await q('equipment', { minPrice: '1000', maxPrice: '3000' }), [32]);
+  });
+  test('combined with category', async () => {
+    // 33 by its title, 32 by its EVENT equipment type ("events" is the plural of the label)
+    assert.deepEqual(await q('events', { categoryId: '2' }), [32, 33]);
+    assert.deepEqual(await q('lenses', { categoryId: '1' }), []);
+    assert.deepEqual(await q('included', { categoryId: '2' }), []);
+  });
+  test('combined with pagination and sorting', async () => {
+    const all = ids((await search({ q: 'equipment', sortBy: 'price' })).body);
+    assert.deepEqual(all, [34, 32, 33]);
+    const p1 = (await search({ q: 'equipment', sortBy: 'price', limit: '2', page: '1' })).body.data;
+    const p2 = (await search({ q: 'equipment', sortBy: 'price', limit: '2', page: '2' })).body.data;
+    assert.deepEqual([...p1.rentals, ...p2.rentals].map((r) => r.id), all);
+    assert.deepEqual(p1.pagination, { page: 1, limit: 2, total: 3, totalPages: 2, hasNextPage: true });
+  });
+  test('keyword is a filter only: scores of matching listings do not change', async () => {
+    const without = Object.fromEntries((await search({ type: 'EQUIPMENT' })).body.data.rentals.map((r) => [r.id, r.search.score]));
+    const withQ = (await search({ type: 'EQUIPMENT', q: 'equipment' })).body.data.rentals;
+    for (const r of withQ) assert.equal(r.search.score, without[r.id]);
+  });
+  test(`invalid keywords: over ${KEYWORD_MAX_LENGTH} characters, too many words, repeated`, async () => {
+    await expect400({ q: 'x'.repeat(KEYWORD_MAX_LENGTH + 1) }, 'q must be 100 characters or fewer.');
+    await expect400({ q: 'one two three four five six' }, 'q can have at most 5 words.');
+    const response = await fetch(`${baseUrl}/api/rentals/search?q=honda&q=toyota`);
+    assert.equal(response.status, 400);
+    assert.equal((await search({ q: '🚲'.repeat(100) })).response.status, 200, 'emoji count as one character');
+  });
+  test('LIKE wildcards in the keyword are not wildcards: % and _ are removed', async () => {
+    assert.deepEqual(toKeywordTerms('100% _honda\\'), ['100', 'honda']);
+    assert.deepEqual(await q('%'), sortedIds((await search()).body), 'only wildcards = no keyword');
+    calls = [];
+    await search({ q: 'Hon%da' });
+    assert.ok(JSON.stringify(calls[0].where.AND).includes('"contains":"Hon"'), 'split into plain words');
+  });
+  test('keyword filter is built only from Prisma filters on real fields', async () => {
+    await search({ q: 'Honda' });
+    const fields = JSON.stringify(calls[0].where.AND);
+    for (const f of ['title', 'description', 'category', 'makeModel', 'specifications']) assert.ok(fields.includes(`"${f}"`), f);
+    assert.ok(!/raw|\$queryRaw/.test(fields));
+  });
+  test('enum label matching helper', () => {
+    assert.deepEqual(matchEnumValues('bi', ['BICYCLE']), [], 'too short');
+    assert.deepEqual(matchEnumValues('cycle', ['MOTORCYCLE', 'CAR', 'THREE_WHEELER', 'BICYCLE']), ['MOTORCYCLE', 'BICYCLE']);
+    assert.deepEqual(matchEnumValues('Three-Wheelers', ['THREE_WHEELER']), ['THREE_WHEELER']);
+  });
+  test('searches without q are unchanged (no keyword filter in the query)', async () => {
+    rows = baseRows();
+    await search({ type: 'VEHICLE' });
+    assert.equal(calls[0].where.AND, undefined);
+    assert.deepEqual(sortedIds((await search()).body), [1, 2, 3, 6]);
   });
 });
 
