@@ -1,7 +1,10 @@
-// Integration tests for GET /api/rentals (UNI-307 rental feed), GET /api/rentals/:id (rental details) and
-// POST /api/rentals (create a listing with its physical assets) and POST /api/rentals/:id/assets (add assets to a listing).
+// Integration tests for GET /api/rentals (UNI-307 rental feed), GET /api/rentals/:id (rental details),
+// POST /api/rentals (create a listing with its physical assets), PATCH /api/rentals/:id (update a listing),
+// PATCH /api/rentals/:id/location (update the pickup location),
+// POST /api/rentals/:id/assets (add assets to a listing), PATCH /api/rentals/:id/assets/:assetId (update one asset)
+// and DELETE /api/rentals/:id/assets/:assetId (delete one asset).
 // Runs the real Express app; the Prisma calls these routes make (rentalListing.findMany / findFirst, user.findUnique
-// for authentication, and $transaction for creation and adding assets) are replaced by in-memory stand-ins that follow Prisma's
+// for authentication, and $transaction for creating, adding, updating and deleting) are replaced by in-memory stand-ins that follow Prisma's
 // documented semantics, so no database is needed and nothing is written anywhere.
 // Run: node --test test/rentals.test.js
 import './support/offline-database.js'; // must stay first: keeps Prisma away from the shared database
@@ -177,13 +180,20 @@ async function fakeUserFindUnique(args) {
 // ---------- in-memory interactive transaction ----------
 // Like Prisma's $transaction(fn): fn gets a client whose writes only become visible (in `rows`) if fn resolves.
 // If fn throws, everything it wrote is discarded and the error is passed on. The tx client has only the methods
-// the create and add-assets flows should use, so any other call fails the test.
+// the create, update and asset flows should use, so any other call fails the test.
 let transactionCalls = 0;
 let txLog = [];
 let lastCreateData = null;
 let lastCreateManyData = null;
 let failTransactionStartWith = null;
 let failAssetsWith = null;
+let lastUpdateArgs = null;
+let failAssetUpdateWith = null;
+let failAssetDeleteWith = null;
+let lastListingUpdateArgs = null;
+let failListingUpdateWith = null;
+// in-memory rental_bookings: { id, rentalListingId, rentalAssetId, status }
+let bookings = [];
 let nextListingId = 1000;
 let nextAssetId = 9000;
 const NOW = new Date('2026-12-05T09:00:00.000Z');
@@ -192,7 +202,14 @@ async function fakeTransaction(fn) {
   transactionCalls++;
   if (failTransactionStartWith) throw failTransactionStartWith;
   const staged = [...rows];
+  let stagedBookings = bookings;
   const tx = {
+    rentalBooking: {
+      async count({ where }) {
+        txLog.push('rentalBooking.count');
+        return stagedBookings.filter((booking) => booking.rentalAssetId === where.rentalAssetId).length;
+      },
+    },
     category: {
       async findUnique({ where, select }) {
         txLog.push('category.findUnique');
@@ -230,6 +247,29 @@ async function fakeTransaction(fn) {
         staged.push(row);
         return pick(row, select);
       },
+      // where: { id }; scalar fields plus nested vehicleDetail / equipmentDetail { update }, applied to a copy
+      async update({ where, data, select }) {
+        txLog.push('rentalListing.update');
+        lastListingUpdateArgs = { where, data };
+        if (failListingUpdateWith) throw failListingUpdateWith;
+        const index = staged.findIndex((r) => r.id === where.id);
+        const notFound = () => new Prisma.PrismaClientKnownRequestError('Record to update not found.', { code: 'P2025', clientVersion: '6.0.0' });
+        if (index === -1) throw notFound();
+        const { vehicleDetail, equipmentDetail, ...scalars } = data;
+        const row = { ...staged[index], ...scalars, updatedAt: NOW };
+        if (scalars.rentalPrice !== undefined) row.rentalPrice = new Prisma.Decimal(scalars.rentalPrice);
+        if (scalars.categoryId !== undefined) row.category = categories.find((c) => c.id === scalars.categoryId);
+        if (vehicleDetail) {
+          if (!row.vehicleDetail) throw notFound();
+          row.vehicleDetail = { ...row.vehicleDetail, ...vehicleDetail.update };
+        }
+        if (equipmentDetail) {
+          if (!row.equipmentDetail) throw notFound();
+          row.equipmentDetail = { ...row.equipmentDetail, ...equipmentDetail.update };
+        }
+        staged[index] = row;
+        return pick(row, select);
+      },
       async findUnique({ where, select }) {
         txLog.push('rentalListing.findUnique');
         const row = staged.find((r) => r.id === where.id);
@@ -252,18 +292,58 @@ async function fakeTransaction(fn) {
         }
         return { count: data.length };
       },
-      // where: rentalListingId and optionally id: { notIn }; orderBy id; select
+      // where: rentalListingId and optionally id: { notIn } or id: { not }; orderBy id; select
       async findMany({ where, select, orderBy }) {
         txLog.push('rentalAsset.findMany');
         const row = staged.find((r) => r.id === where.rentalListingId);
-        let list = (row?.assets ?? []).filter((asset) => !where.id?.notIn || !where.id.notIn.includes(asset.id));
+        let list = (row?.assets ?? [])
+          .filter((asset) => !where.id?.notIn || !where.id.notIn.includes(asset.id))
+          .filter((asset) => where.id?.not === undefined || asset.id !== where.id.not);
         if (orderBy) list = [...list].sort((a, b) => a.id - b.id);
         return list.map((asset) => pick(asset, select));
+      },
+      // where: id and rentalListingId; the first match with select applied, or null
+      async findFirst({ where, select }) {
+        txLog.push('rentalAsset.findFirst');
+        const row = staged.find((r) => r.id === where.rentalListingId);
+        const asset = row?.assets.find((a) => a.id === where.id);
+        return asset ? pick(asset, select) : null;
+      },
+      // where: { id }; changes the asset (copying its listing first, so a rollback leaves the stored one untouched)
+      async update({ where, data, select }) {
+        txLog.push('rentalAsset.update');
+        lastUpdateArgs = { where, data };
+        if (failAssetUpdateWith) throw failAssetUpdateWith;
+        const index = staged.findIndex((r) => r.assets.some((a) => a.id === where.id));
+        if (index === -1) {
+          throw new Prisma.PrismaClientKnownRequestError('Record to update not found.', { code: 'P2025', clientVersion: '6.0.0' });
+        }
+        const updated = { ...staged[index].assets.find((a) => a.id === where.id), ...data };
+        staged[index] = { ...staged[index], assets: staged[index].assets.map((a) => (a.id === where.id ? updated : a)) };
+        return pick(updated, select);
+      },
+      async count({ where }) {
+        txLog.push('rentalAsset.count');
+        return staged.find((r) => r.id === where.rentalListingId)?.assets.length ?? 0;
+      },
+      // where: { id }; removes the asset and, like the schema's onDelete: SetNull, unlinks its bookings
+      async delete({ where, select }) {
+        txLog.push('rentalAsset.delete');
+        if (failAssetDeleteWith) throw failAssetDeleteWith;
+        const index = staged.findIndex((r) => r.assets.some((a) => a.id === where.id));
+        if (index === -1) {
+          throw new Prisma.PrismaClientKnownRequestError('Record to delete does not exist.', { code: 'P2025', clientVersion: '6.0.0' });
+        }
+        const removed = staged[index].assets.find((a) => a.id === where.id);
+        staged[index] = { ...staged[index], assets: staged[index].assets.filter((a) => a.id !== where.id) };
+        stagedBookings = stagedBookings.map((b) => (b.rentalAssetId === where.id ? { ...b, rentalAssetId: null } : b));
+        return pick(removed, select);
       },
     },
   };
   const result = await fn(tx); // throws -> staged writes are dropped
   rows = staged; // commit
+  bookings = stagedBookings;
   return result;
 }
 
@@ -310,6 +390,12 @@ beforeEach(() => {
   lastCreateManyData = null;
   failTransactionStartWith = null;
   failAssetsWith = null;
+  lastUpdateArgs = null;
+  failAssetUpdateWith = null;
+  failAssetDeleteWith = null;
+  lastListingUpdateArgs = null;
+  failListingUpdateWith = null;
+  bookings = [];
   nextListingId = 1000;
   nextAssetId = 9000;
   console.error = originalConsoleError;
@@ -1548,5 +1634,1412 @@ describe('POST /api/rentals/:id/assets', () => {
       }),
     });
     assert.equal(created.status, 201);
+  });
+});
+
+describe('PATCH /api/rentals/:id/assets/:assetId', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const patch = async (rentalId, assetId, body, { token = tokenFor(1) } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/assets/${assetId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+  const assetOf = (rentalId, assetId) => rows.find((row) => row.id === rentalId).assets.find((asset) => asset.id === assetId);
+  const publicFields = ({ id, assetIdentifier, status, notes }) => ({ id, assetIdentifier, status, notes });
+
+  // Listing 12 (provider 7): 503 Bike 03 MAINTENANCE 'Brake service', 501 Bike 01 AVAILABLE, 502 Bike 02 RENTED 'Basket fitted'.
+  // Listing 13 (provider 7): 601 Scooter A.
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(13, {
+        assets: [{ id: 601, rentalListingId: 13, assetIdentifier: 'Scooter A', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] }],
+      }),
+    ];
+  });
+
+  const ORIGINAL_501 = { id: 501, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null };
+  // Asset 501 is exactly as it was, nothing was written, and (when the request failed early) the database was never asked
+  const assertNothingUpdated = ({ transactionStarted = false } = {}) => {
+    assert.deepEqual(publicFields(assetOf(12, 501)), ORIGINAL_501, 'asset 501 unchanged');
+    assert.equal(rows.find((row) => row.id === 12).assets.length, 3, 'listing 12 still has 3 assets');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalAsset.update') || failAssetUpdateWith, 'no update written');
+  };
+
+  // ---------- success ----------
+  test('updates only the status: 200 with the updated asset', async () => {
+    const { response, body } = await patch(12, 501, { status: 'MAINTENANCE' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(body, {
+      status: 'success',
+      message: 'Asset updated successfully.',
+      data: {
+        rentalId: 12,
+        asset: { id: 501, assetIdentifier: 'Bike 01', status: 'MAINTENANCE', notes: null, createdAt: '2026-11-01T10:00:00.000Z' },
+      },
+    });
+    assert.deepEqual(lastUpdateArgs, { where: { id: 501 }, data: { status: 'MAINTENANCE' } });
+  });
+
+  test('a status-only change skips the duplicate check', async () => {
+    await patch(12, 501, { status: 'RETIRED' });
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalAsset.update']);
+  });
+
+  test('an identifier change runs every step in one transaction, including the duplicate check', async () => {
+    await patch(12, 501, { assetIdentifier: 'Bike 10' });
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalAsset.findMany', 'rentalAsset.update']);
+  });
+
+  test('updates only the notes, leaving identifier and status as they were', async () => {
+    const { response, body } = await patch(12, 502, { notes: '  New basket  ' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastUpdateArgs.data, { notes: 'New basket' });
+    assert.deepEqual(publicFields(body.data.asset), { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'New basket' });
+  });
+
+  for (const [name, notes] of [['null', null], ['empty', ''], ['blank', '   ']]) {
+    test(`${name} notes clear the notes`, async () => {
+      const { response, body } = await patch(12, 502, { notes });
+      assert.equal(response.status, 200);
+      assert.deepEqual(lastUpdateArgs.data, { notes: null });
+      assert.equal(body.data.asset.notes, null);
+      assert.equal(assetOf(12, 502).notes, null);
+    });
+  }
+
+  test('updates only the identifier (trimmed)', async () => {
+    const { response, body } = await patch(12, 501, { assetIdentifier: '  Bike 10  ' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastUpdateArgs.data, { assetIdentifier: 'Bike 10' });
+    assert.deepEqual(publicFields(body.data.asset), { ...ORIGINAL_501, assetIdentifier: 'Bike 10' });
+  });
+
+  test('updates all three fields at once', async () => {
+    const { response, body } = await patch(12, 503, { assetIdentifier: 'Bike 03B', status: 'AVAILABLE', notes: 'Brakes fixed' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(publicFields(body.data.asset), { id: 503, assetIdentifier: 'Bike 03B', status: 'AVAILABLE', notes: 'Brakes fixed' });
+  });
+
+  test('GET /api/rentals/:id shows the change; other assets and listings are untouched', async () => {
+    const updated = (await patch(12, 501, { status: 'MAINTENANCE', notes: 'Chain' })).body.data.asset;
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data.assets.find((asset) => asset.id === 501), updated);
+    assert.deepEqual(
+      body.data.assets.filter((asset) => asset.id !== 501).map(publicFields),
+      [
+        { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted' },
+        { id: 503, assetIdentifier: 'Bike 03', status: 'MAINTENANCE', notes: 'Brake service' },
+      ]
+    );
+    assert.deepEqual(publicFields(assetOf(13, 601)), { id: 601, assetIdentifier: 'Scooter A', status: 'AVAILABLE', notes: null });
+  });
+
+  // ---------- the asset's own identifier is not a duplicate ----------
+  for (const [name, identifier, stored] of [
+    ['the same identifier', 'Bike 01', 'Bike 01'],
+    ['its own identifier in another case', 'BIKE 01', 'BIKE 01'],
+    ['its own identifier with surrounding spaces', '  bike 01 ', 'bike 01'],
+  ]) {
+    test(`allows ${name}`, async () => {
+      const { response, body } = await patch(12, 501, { assetIdentifier: identifier, notes: 'checked' });
+      assert.equal(response.status, 200);
+      assert.equal(body.data.asset.assetIdentifier, stored);
+    });
+  }
+
+  test("an identifier used by another listing's asset is allowed (unique per listing)", async () => {
+    const { response } = await patch(12, 501, { assetIdentifier: 'Scooter A' });
+    assert.equal(response.status, 200);
+  });
+
+  test('the owner can update an asset of an INACTIVE listing', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response } = await patch(12, 501, { status: 'RETIRED' });
+    assert.equal(response.status, 200);
+    assert.equal(assetOf(12, 501).status, 'RETIRED');
+  });
+
+  test('every asset status can be set', async () => {
+    for (const status of ['AVAILABLE', 'RENTED', 'MAINTENANCE', 'RETIRED']) {
+      const { response } = await patch(12, 501, { status });
+      assert.equal(response.status, 200);
+      assert.equal(assetOf(12, 501).status, status);
+    }
+  });
+
+  test('identifier length counts an emoji as one character', async () => {
+    const { response } = await patch(12, 501, { assetIdentifier: '🚲'.repeat(100) });
+    assert.equal(response.status, 200);
+  });
+
+  // ---------- read-only fields ----------
+  test('client cannot change the asset id, its listing or createdAt', async () => {
+    const { response, body } = await patch(12, 501, {
+      id: 999, rentalListingId: 13, createdAt: '2030-01-01T00:00:00.000Z', bookings: [], status: 'RENTED',
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastUpdateArgs, { where: { id: 501 }, data: { status: 'RENTED' } });
+    assert.equal(body.data.asset.id, 501);
+    assert.equal(body.data.asset.createdAt, '2026-11-01T10:00:00.000Z');
+    assert.equal(assetOf(12, 501).status, 'RENTED');
+    assert.deepEqual(rows.find((row) => row.id === 13).assets.map((asset) => asset.id), [601]);
+  });
+
+  // ---------- invalid ids ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '2147483648']) {
+    test(`400 for rental id ${badId}, before any database access`, async () => {
+      const { response, body } = await patch(badId, 501, { status: 'RENTED' });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingUpdated();
+    });
+    test(`400 for asset id ${badId}, before any database access`, async () => {
+      const { response, body } = await patch(12, badId, { status: 'RENTED' });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Asset ID must be a valid positive integer.' });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- invalid body ----------
+  const NO_FIELDS = 'Provide at least one field to update: assetIdentifier, status, notes.';
+  const STATUS_RULE = 'Status must be one of: AVAILABLE, RENTED, MAINTENANCE, RETIRED.';
+  const invalidBodies = [
+    ['body is an array', [{ status: 'RENTED' }], 'Request body must be a JSON object.'],
+    ['body is empty', {}, NO_FIELDS],
+    ['only read-only fields', { id: 5, rentalListingId: 13 }, NO_FIELDS],
+    ['identifier null', { assetIdentifier: null }, 'Asset identifier is required.'],
+    ['identifier empty', { assetIdentifier: '' }, 'Asset identifier is required.'],
+    ['identifier blank', { assetIdentifier: '   ' }, 'Asset identifier is required.'],
+    ['identifier not text', { assetIdentifier: 7 }, 'Asset identifier is required.'],
+    ['identifier too long', { assetIdentifier: 'x'.repeat(101) }, 'Asset identifier must be 100 characters or fewer.'],
+    ['status null', { status: null }, STATUS_RULE],
+    ['status unknown', { status: 'LOST' }, STATUS_RULE],
+    ['status lower-case', { status: 'rented' }, STATUS_RULE],
+    ['notes not text', { notes: 5 }, 'Notes must be text.'],
+    ['notes an object', { notes: { text: 'x' } }, 'Notes must be text.'],
+    ['notes too long', { notes: 'n'.repeat(256) }, 'Notes must be 255 characters or fewer.'],
+    ['one valid and one invalid field', { status: 'RENTED', notes: 5 }, 'Notes must be text.'],
+  ];
+  for (const [name, requestBody, message] of invalidBodies) {
+    test(`400 when ${name}, before any database access`, async () => {
+      const { response, body } = await patch(12, 501, requestBody);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- duplicate identifiers ----------
+  for (const [name, identifier, shown] of [
+    ['same text', 'Bike 02', 'Bike 02'],
+    ['different case', 'bike 02', 'bike 02'],
+    ['surrounding spaces', '  BIKE 03  ', 'BIKE 03'],
+  ]) {
+    test(`409 when the new identifier matches another asset of the listing (${name}); nothing is updated`, async () => {
+      const { response, body } = await patch(12, 501, { assetIdentifier: identifier, status: 'RETIRED' });
+      assert.equal(response.status, 409);
+      assert.deepEqual(body, { status: 'error', message: `Asset identifier "${shown}" is already used by another asset of this listing.` });
+      assertNothingUpdated({ transactionStarted: true });
+      assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalAsset.findMany']);
+    });
+  }
+
+  test('409 also matches another identifier stored with stray spaces', async () => {
+    rows = [
+      detailListing(12, {
+        assets: [
+          { id: 501, rentalListingId: 12, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] },
+          { id: 509, rentalListingId: 12, assetIdentifier: ' Bike 09 ', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] },
+        ],
+      }),
+    ];
+    const { response } = await patch(12, 501, { assetIdentifier: 'bike 09' });
+    assert.equal(response.status, 409);
+    assert.equal(assetOf(12, 501).assetIdentifier, 'Bike 01');
+  });
+
+  // ---------- missing listing or asset ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await patch(999, 501, { status: 'RENTED' });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  test('404 when the asset does not exist', async () => {
+    const { response, body } = await patch(12, 999, { status: 'RENTED' });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 999 was not found in rental 12.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test("404 when the asset belongs to another listing; that listing's asset is untouched", async () => {
+    const { response, body } = await patch(12, 601, { status: 'RETIRED' });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 601 was not found in rental 12.' });
+    assert.equal(assetOf(13, 601).status, 'AVAILABLE');
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  // ---------- authentication and ownership ----------
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is updated`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await patch(12, 501, { status: 'RETIRED' }, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingUpdated();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the ids and body', async () => {
+    for (const [rentalId, assetId, requestBody] of [[12, 501, { status: 'RETIRED' }], ['abc', 'xyz', {}]]) {
+      const { response, body } = await patch(rentalId, assetId, requestBody, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to manage rental assets.' });
+    }
+    assertNothingUpdated();
+  });
+
+  test("403 when another provider tries to update the listing's asset; nothing is updated", async () => {
+    const { response, body } = await patch(12, 501, { status: 'RETIRED' }, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only update assets of your own rental listings.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the update fails: nothing changes, and the next request works', async () => {
+    console.error = () => {};
+    failAssetUpdateWith = new Error('connection lost mid-update');
+    const { response, body } = await patch(12, 501, { assetIdentifier: 'Bike 10', status: 'RETIRED' });
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while updating the rental asset' });
+    assert.ok(txLog.includes('rentalAsset.update'), 'the update was attempted');
+    assertNothingUpdated({ transactionStarted: true });
+
+    failAssetUpdateWith = null;
+    const retry = await patch(12, 501, { assetIdentifier: 'Bike 10', status: 'RETIRED' });
+    assert.equal(retry.response.status, 200);
+    assert.deepEqual(publicFields(assetOf(12, 501)), { ...ORIGINAL_501, assetIdentifier: 'Bike 10', status: 'RETIRED' });
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await patch(12, 501, { status: 'RETIRED' });
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await patch(12, 501, { status: 'RETIRED' });
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await patch(12, 501, { status: 'RETIRED' });
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private or internal fields', async () => {
+    const { body } = await patch(12, 501, { notes: 'ok' });
+    const text = JSON.stringify(body);
+    for (const secret of ['"rentalListingId"', '"bookings"', '"providerId"', 'passwordHash', 'provider@campus.ac.lk', 'student-id.pdf', 'internal admin note']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('GET /api/rentals, GET /api/rentals/:id, POST /api/rentals and POST /api/rentals/:id/assets keep working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        body: JSON.stringify(body),
+      });
+    const added = await send('/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] });
+    assert.equal(added.status, 201);
+
+    const created = await send('/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+});
+
+describe('DELETE /api/rentals/:id/assets/:assetId', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const remove = async (rentalId, assetId, { token = tokenFor(1) } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/assets/${assetId}`, {
+      method: 'DELETE',
+      headers: { ...(token && { Authorization: `Bearer ${token}` }) },
+    });
+    return { response, body: await response.json() };
+  };
+  const assetIdsOf = (rentalId) => rows.find((row) => row.id === rentalId).assets.map((asset) => asset.id).sort((a, b) => a - b);
+
+  // Listing 12 (provider 7): assets 501, 502, 503. Listing 13 (provider 7): asset 601 only.
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(13, {
+        assets: [{ id: 601, rentalListingId: 13, assetIdentifier: 'Scooter A', status: 'AVAILABLE', notes: null, createdAt: NOW, bookings: [] }],
+      }),
+    ];
+  });
+
+  // Every asset is still there, and (when the request failed early) the database was never asked
+  const assertNothingDeleted = ({ transactionStarted = false } = {}) => {
+    assert.deepEqual(assetIdsOf(12), [501, 502, 503], 'listing 12 assets unchanged');
+    assert.deepEqual(assetIdsOf(13), [601], 'listing 13 assets unchanged');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalAsset.delete') || failAssetDeleteWith, 'no delete written');
+  };
+
+  // ---------- success ----------
+  test('deletes the asset: 200 with the deleted asset', async () => {
+    const { response, body } = await remove(12, 502);
+    assert.equal(response.status, 200);
+    assert.deepEqual(body, {
+      status: 'success',
+      message: 'Asset deleted successfully.',
+      data: {
+        rentalId: 12,
+        asset: { id: 502, assetIdentifier: 'Bike 02', status: 'RENTED', notes: 'Basket fitted', createdAt: '2026-11-02T10:00:00.000Z' },
+      },
+    });
+  });
+
+  test('deletes only the requested asset; other assets and listings are untouched', async () => {
+    await remove(12, 502);
+    assert.deepEqual(assetIdsOf(12), [501, 503]);
+    assert.deepEqual(assetIdsOf(13), [601]);
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data.assets.map((asset) => asset.assetIdentifier), ['Bike 01', 'Bike 03']);
+  });
+
+  test('steps run in one transaction: find listing, find asset, check bookings, count assets, delete', async () => {
+    await remove(12, 501);
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalBooking.count', 'rentalAsset.count', 'rentalAsset.delete']);
+  });
+
+  test('deleting the same asset twice gives 404 the second time', async () => {
+    assert.equal((await remove(12, 501)).response.status, 200);
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 501 was not found in rental 12.' });
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('assets can be deleted one by one until one is left', async () => {
+    assert.equal((await remove(12, 501)).response.status, 200);
+    assert.equal((await remove(12, 503)).response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502]);
+    assert.equal((await remove(12, 502)).response.status, 409);
+    assert.deepEqual(assetIdsOf(12), [502]);
+  });
+
+  test('the owner can delete an asset of an INACTIVE listing', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('a request body is ignored', async () => {
+    const response = await fetch(`${baseUrl}/api/rentals/12/assets/501`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+      body: JSON.stringify({ id: 502, rentalListingId: 13 }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+    assert.deepEqual(assetIdsOf(13), [601]);
+  });
+
+  test('bookings of other assets do not block the delete and are left untouched', async () => {
+    bookings = [{ id: 70, rentalListingId: 12, rentalAssetId: 502, status: 'ACCEPTED' }];
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 200);
+    assert.deepEqual(bookings, [{ id: 70, rentalListingId: 12, rentalAssetId: 502, status: 'ACCEPTED' }]);
+  });
+
+  // ---------- refused deletes ----------
+  for (const status of ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED', 'COMPLETED']) {
+    test(`409 when the asset has a ${status} booking; the asset and booking are kept`, async () => {
+      bookings = [{ id: 70, rentalListingId: 12, rentalAssetId: 501, status }];
+      const { response, body } = await remove(12, 501);
+      assert.equal(response.status, 409);
+      assert.deepEqual(body, {
+        status: 'error',
+        message: 'This asset has bookings and cannot be deleted. Set its status to RETIRED to stop it being rented.',
+      });
+      assertNothingDeleted({ transactionStarted: true });
+      assert.deepEqual(bookings, [{ id: 70, rentalListingId: 12, rentalAssetId: 501, status }], 'booking still linked to the asset');
+      assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalAsset.findFirst', 'rentalBooking.count']);
+    });
+  }
+
+  test("409 when deleting the listing's only asset; it is kept", async () => {
+    const { response, body } = await remove(13, 601);
+    assert.equal(response.status, 409);
+    assert.deepEqual(body, {
+      status: 'error',
+      message: "A rental listing must keep at least one physical asset. Set this asset's status to RETIRED instead.",
+    });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  test('the booking check comes before the last-asset check', async () => {
+    bookings = [{ id: 71, rentalListingId: 13, rentalAssetId: 601, status: 'COMPLETED' }];
+    const { body } = await remove(13, 601);
+    assert.match(body.message, /has bookings/);
+  });
+
+  // ---------- invalid ids ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '2147483648']) {
+    test(`400 for rental id ${badId}, before any database access`, async () => {
+      const { response, body } = await remove(badId, 501);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingDeleted();
+    });
+    test(`400 for asset id ${badId}, before any database access`, async () => {
+      const { response, body } = await remove(12, badId);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Asset ID must be a valid positive integer.' });
+      assertNothingDeleted();
+    });
+  }
+
+  // ---------- missing listing or asset ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await remove(999, 501);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingDeleted({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  test('404 when the asset does not exist', async () => {
+    const { response, body } = await remove(12, 999);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 999 was not found in rental 12.' });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  test('404 when the asset belongs to another listing; it is not deleted', async () => {
+    const { response, body } = await remove(12, 601);
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Asset with ID 601 was not found in rental 12.' });
+    assertNothingDeleted({ transactionStarted: true });
+  });
+
+  // ---------- authentication and ownership ----------
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is deleted`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await remove(12, 501, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingDeleted();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the ids', async () => {
+    for (const [rentalId, assetId] of [[12, 501], ['abc', 'xyz']]) {
+      const { response, body } = await remove(rentalId, assetId, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to manage rental assets.' });
+    }
+    assertNothingDeleted();
+  });
+
+  test("403 when another provider tries to delete the listing's asset; nothing is deleted", async () => {
+    const { response, body } = await remove(12, 501, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only delete assets of your own rental listings.' });
+    assertNothingDeleted({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the delete fails: the asset is kept, and the next request works', async () => {
+    console.error = () => {};
+    failAssetDeleteWith = new Error('connection lost mid-delete');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while deleting the rental asset' });
+    assert.ok(txLog.includes('rentalAsset.delete'), 'the delete was attempted');
+    assertNothingDeleted({ transactionStarted: true });
+
+    failAssetDeleteWith = null;
+    assert.equal((await remove(12, 501)).response.status, 200);
+    assert.deepEqual(assetIdsOf(12), [502, 503]);
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await remove(12, 501);
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await remove(12, 501);
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private or internal fields', async () => {
+    const { body } = await remove(12, 501);
+    const text = JSON.stringify(body);
+    for (const secret of ['"rentalListingId"', '"bookings"', '"providerId"', 'passwordHash', 'provider@campus.ac.lk', 'student-id.pdf', 'internal admin note']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('every other rental endpoint keeps working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (method, path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        body: JSON.stringify(body),
+      });
+    assert.equal((await send('POST', '/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] })).status, 201);
+    assert.equal((await send('PATCH', '/api/rentals/12/assets/501', { status: 'MAINTENANCE' })).status, 200);
+    const created = await send('POST', '/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+});
+
+describe('PATCH /api/rentals/:id', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const patch = async (rentalId, body, { token = tokenFor(1) } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+  const rowOf = (id) => rows.find((row) => row.id === id);
+
+  // 12: VEHICLE (provider 7), 14: EQUIPMENT (provider 7), 15: OTHER (provider 7)
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(14, {
+        itemType: 'EQUIPMENT',
+        vehicleDetail: null,
+        equipmentDetail: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+      }),
+      detailListing(15, { itemType: 'OTHER', vehicleDetail: null }),
+    ];
+  });
+
+  // Every listing is exactly as it was, and (when the request failed early) the database was never asked.
+  // Compared as JSON: Prisma Decimals cannot be structuredClone'd, and JSON keeps every stored value.
+  let snapshot;
+  beforeEach(() => {
+    snapshot = JSON.stringify(rows);
+  });
+  const assertNothingUpdated = ({ transactionStarted = false } = {}) => {
+    assert.equal(JSON.stringify(rows), snapshot, 'no listing changed');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalListing.update') || failListingUpdateWith, 'no update written');
+  };
+
+  // ---------- success ----------
+  test('updates only the title: 200 with the listing in the GET /api/rentals/:id shape', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { response, body } = await patch(12, { title: '  Honda Dio scooters  ' });
+    assert.equal(response.status, 200);
+    assert.equal(body.status, 'success');
+    assert.equal(body.message, 'Rental listing updated successfully.');
+    assert.deepEqual(body.data, { ...before, title: 'Honda Dio scooters', updatedAt: '2026-12-05T09:00:00.000Z' });
+    assert.deepEqual(lastListingUpdateArgs.data, { title: 'Honda Dio scooters' });
+    assert.deepEqual(lastListingUpdateArgs.where, { id: 12 });
+  });
+
+  test('the change is stored: GET /api/rentals/:id returns exactly the updated listing', async () => {
+    const updated = (await patch(12, { condition: 'Excellent', rentalPrice: 1800 })).body.data;
+    const { body } = await get('/api/rentals/12');
+    assert.deepEqual(body.data, updated);
+  });
+
+  test('steps run in one transaction: find listing, then update', async () => {
+    await patch(12, { title: 'New title' });
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalListing.update']);
+  });
+
+  test('updates every listing field at once, with the category checked in the same transaction', async () => {
+    const { response, body } = await patch(12, {
+      title: 'Camping kit',
+      description: '  Tent and stove  ',
+      condition: 'Like new',
+      rentalPrice: '2500.50',
+      rentalPeriod: 'WEEKLY',
+      categoryId: 2,
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, {
+      title: 'Camping kit',
+      description: 'Tent and stove',
+      condition: 'Like new',
+      rentalPrice: '2500.50',
+      rentalPeriod: 'WEEKLY',
+      categoryId: 2,
+    });
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'category.findUnique', 'rentalListing.update']);
+    assert.equal(body.data.rentalPrice, 2500.5);
+    assert.equal(body.data.rentalPeriod, 'WEEKLY');
+    assert.deepEqual(body.data.category, { id: 2, name: 'Event & Camping Equipment', slug: 'equipment' });
+  });
+
+  for (const [sent, stored, shown] of [[1500, '1500', 1500], [99.9, '99.9', 99.9], ['0.01', '0.01', 0.01], [99999999.99, '99999999.99', 99999999.99]]) {
+    test(`rentalPrice ${JSON.stringify(sent)} is stored exactly as ${stored}`, async () => {
+      const { response, body } = await patch(12, { rentalPrice: sent });
+      assert.equal(response.status, 200);
+      assert.equal(lastListingUpdateArgs.data.rentalPrice, stored);
+      assert.equal(body.data.rentalPrice, shown);
+    });
+  }
+
+  test('updates vehicle details; the pickup location and coordinates are unchanged', async () => {
+    const { response, body } = await patch(12, { vehicle: { vehicleType: 'CAR', makeModel: ' Toyota Vitz ', specifications: 'Automatic' } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { vehicleType: 'CAR', makeModel: 'Toyota Vitz', specifications: 'Automatic' } } });
+    assert.deepEqual(body.data.vehicle, {
+      vehicleType: 'CAR',
+      makeModel: 'Toyota Vitz',
+      specifications: 'Automatic',
+      pickupLocationName: 'Main Gate',
+      latitude: 6.9022,
+      longitude: 79.8612,
+    });
+  });
+
+  test('null or blank specifications clear them', async () => {
+    for (const specifications of [null, '   ']) {
+      const { response, body } = await patch(12, { vehicle: { specifications } });
+      assert.equal(response.status, 200);
+      assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { specifications: null } } });
+      assert.equal(body.data.vehicle.specifications, null);
+    }
+  });
+
+  test('pickup location and coordinates sent with vehicle details are ignored', async () => {
+    const { response, body } = await patch(12, {
+      vehicle: { makeModel: 'Honda Dio 2024', pickupLocationName: 'Somewhere else', latitude: 7.1, longitude: 80.1 },
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { makeModel: 'Honda Dio 2024' } } });
+    assert.equal(body.data.vehicle.pickupLocationName, 'Main Gate');
+    assert.equal(body.data.vehicle.latitude, 6.9022);
+  });
+
+  test('updates equipment details of an EQUIPMENT listing; its pickup location is unchanged', async () => {
+    const { response, body } = await patch(14, { equipment: { equipmentType: 'EVENT', specifications: 'PA system', pickupLocationName: 'Elsewhere' } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { equipmentDetail: { update: { equipmentType: 'EVENT', specifications: 'PA system' } } });
+    assert.deepEqual(body.data.equipment, { equipmentType: 'EVENT', specifications: 'PA system', pickupLocationName: 'Hostel B' });
+    assert.equal(body.data.vehicle, null);
+  });
+
+  test('listing fields and details can change in the same request', async () => {
+    const { response, body } = await patch(12, { title: 'Two scooters', vehicle: { makeModel: 'Honda Dio' } });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { title: 'Two scooters', vehicleDetail: { update: { makeModel: 'Honda Dio' } } });
+    assert.equal(body.data.title, 'Two scooters');
+  });
+
+  test('an OTHER listing can update its listing fields', async () => {
+    const { response, body } = await patch(15, { rentalPeriod: 'HOURLY' });
+    assert.equal(response.status, 200);
+    assert.equal(body.data.rentalPeriod, 'HOURLY');
+  });
+
+  test('physical assets and images are preserved', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { body } = await patch(12, { title: 'New title', description: 'New description' });
+    assert.deepEqual(body.data.assets, before.assets);
+    assert.deepEqual(body.data.images, before.images);
+    assert.equal(JSON.stringify(rowOf(12).assets), JSON.stringify(JSON.parse(snapshot).find((row) => row.id === 12).assets));
+  });
+
+  test('protected fields are ignored: id, provider, item type, status, dates, assets, images', async () => {
+    const { response, body } = await patch(12, {
+      id: 99, providerId: 8, provider: { id: 8 }, itemType: 'EQUIPMENT', status: 'DEACTIVATED',
+      createdAt: '2030-01-01T00:00:00.000Z', updatedAt: '2030-01-01T00:00:00.000Z',
+      assets: [{ assetIdentifier: 'Injected' }], images: [{ imageUrl: 'https://evil.example/x.jpg' }],
+      title: 'Only this changes',
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs, { where: { id: 12 }, data: { title: 'Only this changes' } });
+    assert.equal(body.data.id, 12);
+    assert.equal(body.data.provider.id, 7);
+    assert.equal(body.data.itemType, 'VEHICLE');
+    assert.equal(body.data.status, 'ACTIVE');
+    assert.equal(body.data.createdAt, '2026-11-01T08:00:00.000Z');
+    assert.equal(body.data.assets.length, 3);
+    assert.equal(body.data.images.length, 2);
+  });
+
+  test('the owner can update an INACTIVE listing; it stays INACTIVE', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response, body } = await patch(12, { title: 'Back soon' });
+    assert.equal(response.status, 200);
+    assert.equal(body.data.status, 'INACTIVE');
+  });
+
+  test('maximum lengths are accepted (an emoji counts as one character)', async () => {
+    const { response } = await patch(12, {
+      title: '🚲'.repeat(200),
+      condition: 'c'.repeat(100),
+      vehicle: { makeModel: 'm'.repeat(150) },
+    });
+    assert.equal(response.status, 200);
+  });
+
+  // ---------- invalid rental id ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '2147483648']) {
+    test(`400 for rental id ${badId}, before any database access`, async () => {
+      const { response, body } = await patch(badId, { title: 'x' });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- invalid body (rejected before any database access) ----------
+  const NO_FIELDS =
+    'Provide at least one field to update: title, description, condition, rentalPrice, rentalPeriod, categoryId, ' +
+    'vehicle (vehicleType, makeModel, specifications) or equipment (equipmentType, specifications).';
+  const PRICE_RULE = 'Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).';
+  const invalidBodies = [
+    ['body is an array', [{ title: 'x' }], 'Request body must be a JSON object.'],
+    ['body is empty', {}, NO_FIELDS],
+    ['only protected fields', { id: 5, providerId: 8, status: 'INACTIVE', itemType: 'OTHER' }, NO_FIELDS],
+    ['only the pickup location', { vehicle: { pickupLocationName: 'X', latitude: 7, longitude: 80 } }, NO_FIELDS],
+    ['empty vehicle details', { vehicle: {} }, NO_FIELDS],
+    ['vehicle details null', { vehicle: null }, 'Vehicle details must be an object.'],
+    ['vehicle details an array', { vehicle: [] }, 'Vehicle details must be an object.'],
+    ['equipment details text', { equipment: 'tent' }, 'Equipment details must be an object.'],
+    ['title null', { title: null }, 'Title is required.'],
+    ['title blank', { title: '   ' }, 'Title is required.'],
+    ['title too long', { title: 't'.repeat(201) }, 'Title must be 200 characters or fewer.'],
+    ['description empty', { description: '' }, 'Description is required.'],
+    ['description not text', { description: 5 }, 'Description is required.'],
+    ['description too long', { description: 'd'.repeat(65536) }, 'Description is too long.'],
+    ['condition blank', { condition: ' ' }, 'Condition is required.'],
+    ['condition too long', { condition: 'c'.repeat(101) }, 'Condition must be 100 characters or fewer.'],
+    ['price zero', { rentalPrice: 0 }, PRICE_RULE],
+    ['price negative', { rentalPrice: -5 }, PRICE_RULE],
+    ['price with 3 decimals', { rentalPrice: 1.234 }, PRICE_RULE],
+    ['price not a number', { rentalPrice: 'abc' }, PRICE_RULE],
+    ['price too large', { rentalPrice: 100000000 }, PRICE_RULE],
+    ['price null', { rentalPrice: null }, PRICE_RULE],
+    ['rental period lower-case', { rentalPeriod: 'daily' }, 'Rental period must be one of: HOURLY, DAILY, WEEKLY, MONTHLY.'],
+    ['categoryId text', { categoryId: '1' }, 'categoryId must be a positive whole number.'],
+    ['categoryId zero', { categoryId: 0 }, 'categoryId must be a positive whole number.'],
+    ['categoryId decimal', { categoryId: 1.5 }, 'categoryId must be a positive whole number.'],
+    ['categoryId too large', { categoryId: 2147483648 }, 'categoryId must be a positive whole number.'],
+    ['vehicle type unknown', { vehicle: { vehicleType: 'TRUCK' } }, 'Vehicle type must be one of: MOTORCYCLE, CAR, THREE_WHEELER, BICYCLE.'],
+    ['make and model blank', { vehicle: { makeModel: '' } }, 'Make and model is required.'],
+    ['make and model too long', { vehicle: { makeModel: 'm'.repeat(151) } }, 'Make and model must be 150 characters or fewer.'],
+    ['specifications not text', { vehicle: { specifications: 5 } }, 'Specifications must be text.'],
+    ['equipment type unknown', { equipment: { equipmentType: 'TOOLS' } }, 'Equipment type must be one of: CAMPING, SPORTS, EVENT, ACADEMIC, OTHER.'],
+    ['one valid and one invalid field', { title: 'Fine', rentalPrice: -1 }, PRICE_RULE],
+  ];
+  for (const [name, requestBody, message] of invalidBodies) {
+    test(`400 when ${name}, before any database access`, async () => {
+      const { response, body } = await patch(12, requestBody);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- rules checked inside the transaction ----------
+  const inTransaction = [
+    ['vehicle details on an EQUIPMENT listing', 14, { vehicle: { makeModel: 'x' } }, 'Vehicle details can only be updated on VEHICLE listings.'],
+    ['vehicle details on an OTHER listing', 15, { vehicle: { makeModel: 'x' } }, 'Vehicle details can only be updated on VEHICLE listings.'],
+    ['equipment details on a VEHICLE listing', 12, { equipment: { equipmentType: 'EVENT' } }, 'Equipment details can only be updated on EQUIPMENT listings.'],
+    ['a category that does not exist', 12, { categoryId: 99 }, 'categoryId must refer to an active rental category.'],
+    ['a marketplace category', 12, { categoryId: 3 }, 'categoryId must refer to an active rental category.'],
+    ['an inactive rental category', 12, { categoryId: 4 }, 'categoryId must refer to an active rental category.'],
+  ];
+  for (const [name, rentalId, requestBody, message] of inTransaction) {
+    test(`400 for ${name}; nothing is updated`, async () => {
+      const { response, body } = await patch(rentalId, { title: 'Changed', ...requestBody });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingUpdated({ transactionStarted: true });
+    });
+  }
+
+  // ---------- missing listing, authentication and ownership ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await patch(999, { title: 'x' });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is updated`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await patch(12, { title: 'Hacked' }, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingUpdated();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the id and body', async () => {
+    for (const [rentalId, requestBody] of [[12, { title: 'x' }], ['abc', {}]]) {
+      const { response, body } = await patch(rentalId, requestBody, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to update rental listings.' });
+    }
+    assertNothingUpdated();
+  });
+
+  test('403 when another provider tries to update the listing; nothing is updated', async () => {
+    const { response, body } = await patch(12, { title: 'Hacked' }, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only update your own rental listings.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the update fails: nothing changes, and the next request works', async () => {
+    console.error = () => {};
+    failListingUpdateWith = new Error('connection lost mid-update');
+    const { response, body } = await patch(12, { title: 'New title', vehicle: { makeModel: 'New model' } });
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while updating the rental' });
+    assert.ok(txLog.includes('rentalListing.update'), 'the update was attempted');
+    assertNothingUpdated({ transactionStarted: true });
+
+    failListingUpdateWith = null;
+    const retry = await patch(12, { title: 'New title', vehicle: { makeModel: 'New model' } });
+    assert.equal(retry.response.status, 200);
+    assert.equal(rowOf(12).title, 'New title');
+    assert.equal(rowOf(12).vehicleDetail.makeModel, 'New model');
+  });
+
+  test('a VEHICLE listing with no vehicle details row: 500, nothing changes', async () => {
+    console.error = () => {};
+    rows = [detailListing(12, { vehicleDetail: null })];
+    snapshot = JSON.stringify(rows);
+    const { response } = await patch(12, { title: 'x', vehicle: { makeModel: 'y' } });
+    assert.equal(response.status, 500);
+    // The update was attempted and failed (Prisma P2025), so the transaction kept nothing
+    assert.ok(txLog.includes('rentalListing.update'));
+    assert.equal(JSON.stringify(rows), snapshot, 'no listing changed');
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await patch(12, { title: 'x' });
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await patch(12, { title: 'x' });
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await patch(12, { title: 'x' });
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private provider or account data', async () => {
+    const { body } = await patch(12, { title: 'x' });
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('every other rental endpoint keeps working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (method, path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        ...(body && { body: JSON.stringify(body) }),
+      });
+    assert.equal((await send('POST', '/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] })).status, 201);
+    assert.equal((await send('PATCH', '/api/rentals/12/assets/501', { status: 'MAINTENANCE' })).status, 200);
+    assert.equal((await send('DELETE', '/api/rentals/12/assets/502')).status, 200);
+    const created = await send('POST', '/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+});
+
+describe('PATCH /api/rentals/:id/location', () => {
+  const jwtSecret = () => process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+  const tokenFor = (userId, options = {}) => jwt.sign({ id: userId }, jwtSecret(), { expiresIn: '1h', ...options });
+  const patchLocation = async (rentalId, body, { token = tokenFor(1), raw } = {}) => {
+    const response = await fetch(`${baseUrl}/api/rentals/${rentalId}/location`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: `Bearer ${token}` }) },
+      body: raw ?? JSON.stringify(body),
+    });
+    return { response, body: await response.json() };
+  };
+  const rowOf = (id) => rows.find((row) => row.id === id);
+
+  // 12: VEHICLE at Main Gate (6.9022, 79.8612); 14: EQUIPMENT at Hostel B; 15: OTHER (no location). All provider 7.
+  beforeEach(() => {
+    rows = [
+      detailListing(12),
+      detailListing(14, {
+        itemType: 'EQUIPMENT',
+        vehicleDetail: null,
+        equipmentDetail: { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Hostel B' },
+      }),
+      detailListing(15, { itemType: 'OTHER', vehicleDetail: null }),
+    ];
+  });
+
+  // Every listing is exactly as it was (compared as JSON: Prisma Decimals cannot be structuredClone'd),
+  // and (when the request failed early) the database was never asked
+  let snapshot;
+  beforeEach(() => {
+    snapshot = JSON.stringify(rows);
+  });
+  const assertNothingUpdated = ({ transactionStarted = false } = {}) => {
+    assert.equal(JSON.stringify(rows), snapshot, 'no listing changed');
+    assert.equal(transactionCalls, transactionStarted ? 1 : 0, transactionStarted ? 'one transaction' : 'no transaction started');
+    assert.ok(!txLog.includes('rentalListing.update') || failListingUpdateWith, 'no update written');
+  };
+
+  // ---------- successful updates ----------
+  test('full update of a vehicle listing: 200 with the listing in the GET /api/rentals/:id shape', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { response, body } = await patchLocation(12, {
+      pickupLocationName: '  Sabaragamuwa Uni Main Gate  ',
+      latitude: 6.7146683,
+      longitude: 80.7871215,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(body.status, 'success');
+    assert.equal(body.message, 'Pickup location updated successfully.');
+    assert.deepEqual(body.data, {
+      ...before,
+      updatedAt: '2026-12-05T09:00:00.000Z',
+      vehicle: { ...before.vehicle, pickupLocationName: 'Sabaragamuwa Uni Main Gate', latitude: 6.7146683, longitude: 80.7871215 },
+    });
+    assert.deepEqual(lastListingUpdateArgs, {
+      where: { id: 12 },
+      data: { vehicleDetail: { update: { pickupLocationName: 'Sabaragamuwa Uni Main Gate', latitude: '6.7146683', longitude: '80.7871215' } } },
+    });
+  });
+
+  test('the change is stored: GET /api/rentals/:id returns exactly the updated listing', async () => {
+    const updated = (await patchLocation(12, { latitude: 7.2906, longitude: 80.6337 })).body.data;
+    assert.deepEqual((await get('/api/rentals/12')).body.data, updated);
+  });
+
+  test('steps run in one transaction: find listing, read current location, update', async () => {
+    await patchLocation(12, { latitude: 7.2906 });
+    assert.equal(transactionCalls, 1);
+    assert.deepEqual(txLog, ['rentalListing.findUnique', 'rentalListing.findUnique', 'rentalListing.update']);
+  });
+
+  test('partial update: only the name; coordinates are preserved', async () => {
+    const { response, body } = await patchLocation(12, { pickupLocationName: 'Library entrance' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { pickupLocationName: 'Library entrance' } } });
+    assert.deepEqual(
+      { name: body.data.vehicle.pickupLocationName, lat: body.data.vehicle.latitude, lng: body.data.vehicle.longitude },
+      { name: 'Library entrance', lat: 6.9022, lng: 79.8612 }
+    );
+  });
+
+  test('partial update: only the latitude; the name and longitude are preserved', async () => {
+    const { response, body } = await patchLocation(12, { latitude: 7.5 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { latitude: '7.5000000' } } });
+    assert.deepEqual(
+      { name: body.data.vehicle.pickupLocationName, lat: body.data.vehicle.latitude, lng: body.data.vehicle.longitude },
+      { name: 'Main Gate', lat: 7.5, lng: 79.8612 }
+    );
+  });
+
+  test('partial update: only the longitude; the name and latitude are preserved', async () => {
+    const { response, body } = await patchLocation(12, { longitude: 81.25 });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { longitude: '81.2500000' } } });
+    assert.equal(body.data.vehicle.latitude, 6.9022);
+    assert.equal(body.data.vehicle.longitude, 81.25);
+  });
+
+  test('coordinates are stored to 7 decimal places', async () => {
+    const { body } = await patchLocation(12, { latitude: 6.123456789, longitude: -0.000000049 });
+    assert.deepEqual(lastListingUpdateArgs.data, { vehicleDetail: { update: { latitude: '6.1234568', longitude: '-0.0000000' } } });
+    assert.equal(body.data.vehicle.latitude, 6.1234568);
+  });
+
+  test('an EQUIPMENT listing can update its pickup location name', async () => {
+    const { response, body } = await patchLocation(14, { pickupLocationName: 'Sports complex' });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs.data, { equipmentDetail: { update: { pickupLocationName: 'Sports complex' } } });
+    assert.deepEqual(body.data.equipment, { equipmentType: 'CAMPING', specifications: '4-person tent', pickupLocationName: 'Sports complex' });
+  });
+
+  test('the owner can update the location of an INACTIVE listing; it stays INACTIVE', async () => {
+    rows = [detailListing(12, { status: 'INACTIVE' })];
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 200);
+    assert.equal(body.data.status, 'INACTIVE');
+  });
+
+  test('a 255-character name is accepted (an emoji counts as one character)', async () => {
+    const { response } = await patchLocation(12, { pickupLocationName: '📍'.repeat(255) });
+    assert.equal(response.status, 200);
+  });
+
+  // ---------- boundaries ----------
+  for (const [latitude, longitude] of [[90, 180], [-90, -180], [90, -180], [-90, 180], [0, 1], [1, 0], [0.0000001, 0]]) {
+    test(`accepts latitude ${latitude} and longitude ${longitude}`, async () => {
+      const { response, body } = await patchLocation(12, { latitude, longitude });
+      assert.equal(response.status, 200);
+      assert.equal(body.data.vehicle.latitude, latitude);
+      assert.equal(body.data.vehicle.longitude, longitude);
+    });
+  }
+
+  // ---------- preservation of everything else ----------
+  test('assets, images, listing information and vehicle details are preserved', async () => {
+    const before = (await get('/api/rentals/12')).body.data;
+    const { body } = await patchLocation(12, { pickupLocationName: 'New place', latitude: 7.1, longitude: 80.2 });
+    const { vehicle, updatedAt, ...rest } = body.data;
+    const { vehicle: beforeVehicle, updatedAt: beforeUpdatedAt, ...beforeRest } = before;
+    assert.deepEqual(rest, beforeRest, 'everything outside the pickup location is unchanged');
+    assert.deepEqual(
+      { vehicleType: vehicle.vehicleType, makeModel: vehicle.makeModel, specifications: vehicle.specifications },
+      { vehicleType: beforeVehicle.vehicleType, makeModel: beforeVehicle.makeModel, specifications: beforeVehicle.specifications }
+    );
+    assert.equal(JSON.stringify(rowOf(12).assets), JSON.stringify(JSON.parse(snapshot).find((row) => row.id === 12).assets));
+    assert.equal(JSON.stringify(rowOf(14)), JSON.stringify(JSON.parse(snapshot).find((row) => row.id === 14)));
+  });
+
+  test('listing fields, details, assets and protected fields sent in the body are ignored', async () => {
+    const { response, body } = await patchLocation(12, {
+      latitude: 7.25,
+      id: 99, providerId: 8, status: 'DEACTIVATED', itemType: 'OTHER', title: 'Changed', rentalPrice: 1,
+      vehicleType: 'CAR', makeModel: 'Changed', assets: [], images: [], createdAt: '2030-01-01T00:00:00.000Z',
+      vehicle: { pickupLocationName: 'Nested is ignored' },
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(lastListingUpdateArgs, { where: { id: 12 }, data: { vehicleDetail: { update: { latitude: '7.2500000' } } } });
+    assert.equal(body.data.id, 12);
+    assert.equal(body.data.title, 'Rental 12');
+    assert.equal(body.data.status, 'ACTIVE');
+    assert.equal(body.data.rentalPrice, 1500);
+    assert.equal(body.data.vehicle.makeModel, 'Honda Dio');
+    assert.equal(body.data.vehicle.pickupLocationName, 'Main Gate');
+    assert.equal(body.data.assets.length, 3);
+  });
+
+  // ---------- invalid coordinates and names (rejected before any database access) ----------
+  const LAT_RULE = 'Latitude must be a number between -90 and 90.';
+  const LNG_RULE = 'Longitude must be a number between -180 and 180.';
+  const NO_FIELDS = 'Provide at least one field to update: pickupLocationName, latitude, longitude.';
+  const invalidBodies = [
+    ['latitude above 90', { latitude: 90.0000001 }, LAT_RULE],
+    ['latitude below -90', { latitude: -91 }, LAT_RULE],
+    ['longitude above 180', { longitude: 180.5 }, LNG_RULE],
+    ['longitude below -180', { longitude: -181 }, LNG_RULE],
+    ['latitude as text', { latitude: '6.9' }, LAT_RULE],
+    ['longitude as text', { longitude: '79.8' }, LNG_RULE],
+    ['latitude null', { latitude: null }, LAT_RULE],
+    ['longitude null', { longitude: null }, LNG_RULE],
+    ['latitude true', { latitude: true }, LAT_RULE],
+    ['latitude an object', { latitude: { value: 6.9 } }, LAT_RULE],
+    ['latitude an array', { latitude: [6.9] }, LAT_RULE],
+    ['both coordinates 0', { latitude: 0, longitude: 0 }, 'Pickup location coordinates are required.'],
+    ['valid latitude, invalid longitude', { latitude: 7, longitude: 200 }, LNG_RULE],
+    ['name null', { pickupLocationName: null }, 'Pickup location name is required.'],
+    ['name empty', { pickupLocationName: '' }, 'Pickup location name is required.'],
+    ['name blank', { pickupLocationName: '    ' }, 'Pickup location name is required.'],
+    ['name not text', { pickupLocationName: 42 }, 'Pickup location name is required.'],
+    ['name too long', { pickupLocationName: 'n'.repeat(256) }, 'Pickup location name must be 255 characters or fewer.'],
+    ['valid coordinates, invalid name', { pickupLocationName: '', latitude: 7, longitude: 80 }, 'Pickup location name is required.'],
+    ['body empty', {}, NO_FIELDS],
+    ['only unrelated fields', { title: 'x', status: 'INACTIVE' }, NO_FIELDS],
+    ['only nested vehicle location', { vehicle: { latitude: 7, longitude: 80 } }, NO_FIELDS],
+    ['body is an array', [{ latitude: 7 }], 'Request body must be a JSON object.'],
+  ];
+  for (const [name, requestBody, message] of invalidBodies) {
+    test(`400 when ${name}, before any database access`, async () => {
+      const { response, body } = await patchLocation(12, requestBody);
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingUpdated();
+    });
+  }
+
+  for (const value of ['Infinity', 'NaN', '1e999']) {
+    test(`400 when latitude is ${value} in the raw JSON`, async () => {
+      const raw = value === '1e999' ? '{"latitude": 1e999}' : JSON.stringify({ latitude: value });
+      const { response, body } = await patchLocation(12, null, { raw });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: LAT_RULE });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- rules checked inside the transaction ----------
+  test('400 when one coordinate is changed to 0 while the other is already 0', async () => {
+    rows = [detailListing(12, { vehicleDetail: { ...detailListing(12).vehicleDetail, latitude: new Prisma.Decimal('0.0000000'), longitude: new Prisma.Decimal('79.8612000') } })];
+    snapshot = JSON.stringify(rows);
+    const { response, body } = await patchLocation(12, { longitude: 0 });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'Pickup location coordinates are required.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('400 when sending coordinates for an EQUIPMENT listing', async () => {
+    const { response, body } = await patchLocation(14, { pickupLocationName: 'Gym', latitude: 7, longitude: 80 });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'Equipment listings have no map coordinates; only pickupLocationName can be updated.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('400 for an OTHER listing, which has no pickup location', async () => {
+    const { response, body } = await patchLocation(15, { pickupLocationName: 'Somewhere' });
+    assert.equal(response.status, 400);
+    assert.deepEqual(body, { status: 'error', message: 'This listing has no pickup location to update.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  test('409 when a VEHICLE listing has no vehicle details row; nothing changes', async () => {
+    rows = [detailListing(12, { vehicleDetail: null })];
+    snapshot = JSON.stringify(rows);
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 409);
+    assert.deepEqual(body, { status: 'error', message: 'This listing has no pickup location details to update.' });
+    assertNothingUpdated({ transactionStarted: true });
+  });
+
+  // ---------- invalid rental id ----------
+  for (const badId of ['abc', '0', '-1', '1.5', '1e3', '0x1A', '%20', '2147483648']) {
+    test(`400 for rental id ${JSON.stringify(badId)}, before any database access`, async () => {
+      const { response, body } = await patchLocation(badId, { latitude: 7 });
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message: 'Rental ID must be a valid positive integer.' });
+      assertNothingUpdated();
+    });
+  }
+
+  // ---------- missing listing, authentication and ownership ----------
+  test('404 when the rental listing does not exist', async () => {
+    const { response, body } = await patchLocation(999, { latitude: 7 });
+    assert.equal(response.status, 404);
+    assert.deepEqual(body, { status: 'error', message: 'Rental with ID 999 was not found.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  const authCases = [
+    ['no token', null, 401],
+    ['malformed token', 'not-a-jwt', 401],
+    ['token signed with another secret', jwt.sign({ id: 1 }, 'some-other-secret'), 401],
+    ['expired token', jwt.sign({ id: 1, exp: Math.floor(Date.now() / 1000) - 60 }, process.env.JWT_SECRET || 'unimart_default_jwt_secret'), 401],
+    ['deleted user', 'user:999', 401],
+    ['suspended account', 'user:3', 403],
+  ];
+  for (const [name, token, status] of authCases) {
+    test(`${status} for ${name}; nothing is updated`, async () => {
+      const realToken = typeof token === 'string' && token.startsWith('user:') ? tokenFor(Number(token.slice(5))) : token;
+      const { response, body } = await patchLocation(12, { latitude: 7 }, { token: realToken });
+      assert.equal(response.status, status);
+      assert.equal(body.status, 'error');
+      assertNothingUpdated();
+    });
+  }
+
+  test('403 for a user without a provider profile, checked before the id and body', async () => {
+    for (const [rentalId, requestBody] of [[12, { latitude: 7 }], ['abc', {}]]) {
+      const { response, body } = await patchLocation(rentalId, requestBody, { token: tokenFor(2) });
+      assert.equal(response.status, 403);
+      assert.deepEqual(body, { status: 'error', message: 'You need a provider profile to update rental listings.' });
+    }
+    assertNothingUpdated();
+  });
+
+  test("403 when another provider tries to move the listing's location; nothing is updated", async () => {
+    const { response, body } = await patchLocation(12, { latitude: 7 }, { token: tokenFor(4) });
+    assert.equal(response.status, 403);
+    assert.deepEqual(body, { status: 'error', message: 'You can only update your own rental listings.' });
+    assertNothingUpdated({ transactionStarted: true });
+    assert.deepEqual(txLog, ['rentalListing.findUnique']);
+  });
+
+  // ---------- database errors ----------
+  test('rolls back when the update fails: nothing changes, and the next request works', async () => {
+    console.error = () => {};
+    failListingUpdateWith = new Error('connection lost mid-update');
+    const { response, body } = await patchLocation(12, { pickupLocationName: 'Library', latitude: 7, longitude: 80 });
+    assert.equal(response.status, 500);
+    assert.deepEqual(body, { status: 'error', message: 'Internal server error while updating the pickup location' });
+    assert.ok(txLog.includes('rentalListing.update'), 'the update was attempted');
+    assertNothingUpdated({ transactionStarted: true });
+
+    failListingUpdateWith = null;
+    const retry = await patchLocation(12, { pickupLocationName: 'Library', latitude: 7, longitude: 80 });
+    assert.equal(retry.response.status, 200);
+    assert.equal(rowOf(12).vehicleDetail.pickupLocationName, 'Library');
+  });
+
+  test('500 without internal details for an unexpected error', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Error('secret internal failure at db.internal:4000');
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 500);
+    assert.ok(!JSON.stringify(body).includes('secret internal failure'));
+  });
+
+  test('503 when the database cannot be reached', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientInitializationError("Can't reach database server", '6.0.0');
+    const { response, body } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 503);
+    assert.deepEqual(body, { status: 'error', message: 'Rental service is temporarily unavailable. Please try again later.' });
+  });
+
+  test('503 when the transaction cannot start or times out (P2028)', async () => {
+    console.error = () => {};
+    failTransactionStartWith = new Prisma.PrismaClientKnownRequestError('Transaction API error', { code: 'P2028', clientVersion: '6.0.0' });
+    const { response } = await patchLocation(12, { latitude: 7 });
+    assert.equal(response.status, 503);
+  });
+
+  test('response never exposes private provider or account data', async () => {
+    const { body } = await patchLocation(12, { latitude: 7 });
+    const text = JSON.stringify(body);
+    for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
+      assert.ok(!text.includes(secret), `response contains ${secret}`);
+    }
+  });
+
+  // ---------- existing endpoints ----------
+  test('every other rental endpoint keeps working', async () => {
+    assert.equal((await get('/api/rentals')).response.status, 200);
+    assert.equal((await get('/api/rentals/12')).response.status, 200);
+
+    const send = (method, path, body) =>
+      fetch(`${baseUrl}${path}`, {
+        method,
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+        ...(body && { body: JSON.stringify(body) }),
+      });
+    assert.equal((await send('PATCH', '/api/rentals/12', { title: 'Still works' })).status, 200);
+    assert.equal((await send('POST', '/api/rentals/12/assets', { assets: [{ assetIdentifier: 'Bike 04' }] })).status, 201);
+    assert.equal((await send('PATCH', '/api/rentals/12/assets/501', { status: 'MAINTENANCE' })).status, 200);
+    assert.equal((await send('DELETE', '/api/rentals/12/assets/502')).status, 200);
+    const created = await send('POST', '/api/rentals', {
+      title: 'Bikes', description: 'Two bikes', condition: 'Good', rentalPrice: 500, itemType: 'OTHER', categoryId: 1,
+      assets: [{ assetIdentifier: 'Bike 01' }],
+    });
+    assert.equal(created.status, 201);
+  });
+
+  test('PATCH /api/rentals/:id still cannot change the pickup location', async () => {
+    const { response } = await fetch(`${baseUrl}/api/rentals/12`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokenFor(1)}` },
+      body: JSON.stringify({ title: 'x', vehicle: { latitude: 1, longitude: 1 } }),
+    }).then(async (r) => ({ response: r }));
+    assert.equal(response.status, 200);
+    assert.equal(rowOf(12).vehicleDetail.latitude.toString(), '6.9022');
   });
 });

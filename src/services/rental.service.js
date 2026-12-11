@@ -104,6 +104,22 @@ function coordinate(value, label, limit) {
   return value.toFixed(7);
 }
 
+// Decimal(10, 2) price as exact text, e.g. 1500 -> '1500'
+function rentalPriceValue(value) {
+  const priceText = typeof value === 'number' ? String(value) : value;
+  if (typeof priceText !== 'string' || !PRICE_PATTERN.test(priceText) || Number(priceText) <= 0) {
+    throw new RentalValidationError('Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).');
+  }
+  return priceText;
+}
+
+function categoryIdValue(value) {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_INT_ID) {
+    throw new RentalValidationError('categoryId must be a positive whole number.');
+  }
+  return value;
+}
+
 function pickupLocation(value) {
   return requiredText(value, 'Pickup location name', PICKUP_LOCATION_MAX_LENGTH);
 }
@@ -140,6 +156,33 @@ function validateEquipment(equipment) {
   };
 }
 
+// ---------- one physical asset's fields (shared by create, add and update) ----------
+function assetIdentifierValue(value, prefix) {
+  return requiredText(value, `${prefix}Asset identifier`, ASSET_IDENTIFIER_MAX_LENGTH);
+}
+
+// null, empty or blank notes are stored as null
+function assetNotesValue(value, prefix) {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value !== 'string') {
+    throw new RentalValidationError(`${prefix}Notes must be text.`);
+  }
+  const notes = value.trim() || null;
+  if (notes && characterCount(notes) > ASSET_NOTES_MAX_LENGTH) {
+    throw new RentalValidationError(`${prefix}Notes must be ${ASSET_NOTES_MAX_LENGTH} characters or fewer.`);
+  }
+  return notes;
+}
+
+function assetStatusValue(value, prefix) {
+  return oneOf(value, ASSET_STATUSES, `${prefix}Status`);
+}
+
+// Same matching everywhere: case and surrounding spaces do not make an identifier different
+const identifierKey = (identifier) => identifier.trim().toLowerCase();
+
 function validateAssets(assets) {
   if (!Array.isArray(assets) || assets.length === 0) {
     throw new RentalValidationError('At least one physical asset is required.');
@@ -155,9 +198,9 @@ function validateAssets(assets) {
       throw new RentalValidationError(`${label}: must be an object with an assetIdentifier.`);
     }
 
-    const assetIdentifier = requiredText(asset.assetIdentifier, `${label}: Asset identifier`, ASSET_IDENTIFIER_MAX_LENGTH);
+    const assetIdentifier = assetIdentifierValue(asset.assetIdentifier, `${label}: `);
     // Same matching as the app: case and surrounding spaces do not make an identifier different
-    const key = assetIdentifier.toLowerCase();
+    const key = identifierKey(assetIdentifier);
     if (seen.has(key)) {
       throw new RentalValidationError(
         `${label}: Asset identifier "${assetIdentifier}" is already used by Asset ${seen.get(key)}. Identifiers must be unique within a listing.`
@@ -165,18 +208,8 @@ function validateAssets(assets) {
     }
     seen.set(key, index + 1);
 
-    let notes = null;
-    if (asset.notes !== undefined && asset.notes !== null) {
-      if (typeof asset.notes !== 'string') {
-        throw new RentalValidationError(`${label}: Notes must be text.`);
-      }
-      notes = asset.notes.trim() || null;
-      if (notes && characterCount(notes) > ASSET_NOTES_MAX_LENGTH) {
-        throw new RentalValidationError(`${label}: Notes must be ${ASSET_NOTES_MAX_LENGTH} characters or fewer.`);
-      }
-    }
-
-    const status = asset.status === undefined ? 'AVAILABLE' : oneOf(asset.status, ASSET_STATUSES, `${label}: Status`);
+    const notes = assetNotesValue(asset.notes, `${label}: `);
+    const status = asset.status === undefined ? 'AVAILABLE' : assetStatusValue(asset.status, `${label}: `);
 
     return { assetIdentifier, notes, status };
   });
@@ -198,17 +231,12 @@ export function validateCreateRentalInput(body) {
   const description = longText(body.description, 'Description', { required: true });
   const condition = requiredText(body.condition, 'Condition', CONDITION_MAX_LENGTH);
 
-  const priceText = typeof body.rentalPrice === 'number' ? String(body.rentalPrice) : body.rentalPrice;
-  if (typeof priceText !== 'string' || !PRICE_PATTERN.test(priceText) || Number(priceText) <= 0) {
-    throw new RentalValidationError('Rental price must be a positive amount with at most 2 decimal places (up to 99999999.99).');
-  }
+  const priceText = rentalPriceValue(body.rentalPrice);
 
   const rentalPeriod = body.rentalPeriod === undefined ? 'DAILY' : oneOf(body.rentalPeriod, RENTAL_PERIODS, 'Rental period');
   const itemType = oneOf(body.itemType, ITEM_TYPES, 'Item type');
 
-  if (!Number.isInteger(body.categoryId) || body.categoryId < 1 || body.categoryId > MAX_INT_ID) {
-    throw new RentalValidationError('categoryId must be a positive whole number.');
-  }
+  categoryIdValue(body.categoryId);
 
   // Details must match the item type, so a listing never carries both kinds
   const hasVehicle = body.vehicle !== undefined && body.vehicle !== null;
@@ -248,6 +276,132 @@ export function validateAddAssetsInput(body) {
   }
 
   return { assets: validateAssets(body.assets) };
+}
+
+// Listing information a provider may change with PATCH /api/rentals/:id. Not editable here: id, providerId, itemType
+// (it decides which details table exists), status, createdAt/updatedAt, images, assets (their own endpoints) and
+// the pickup location / coordinates (a separate task). Those fields are ignored if sent.
+const UPDATABLE_LISTING_FIELDS = ['title', 'description', 'condition', 'rentalPrice', 'rentalPeriod', 'categoryId'];
+const UPDATABLE_VEHICLE_FIELDS = ['vehicleType', 'makeModel', 'specifications'];
+const UPDATABLE_EQUIPMENT_FIELDS = ['equipmentType', 'specifications'];
+
+// The editable fields present in a vehicle/equipment details object, or null when nothing in it is editable
+function detailChanges(details, label, fields, validators) {
+  if (details === undefined) {
+    return null;
+  }
+  if (details === null || typeof details !== 'object' || Array.isArray(details)) {
+    throw new RentalValidationError(`${label} must be an object.`);
+  }
+  const changes = {};
+  for (const field of fields) {
+    if (details[field] !== undefined) {
+      changes[field] = validators[field](details[field]);
+    }
+  }
+  return Object.keys(changes).length > 0 ? changes : null;
+}
+
+/**
+ * Validate and normalise a rental listing update body (partial: only the fields sent are changed)
+ * Uses the same rules as rental creation.
+ * @param {*} body - parsed JSON body
+ * @returns {{ listing: Object, vehicle: Object|null, equipment: Object|null }} only the fields to change
+ * @throws {RentalValidationError} with a user-facing message
+ */
+export function validateUpdateRentalInput(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RentalValidationError('Request body must be a JSON object.');
+  }
+
+  const listing = {};
+  if (body.title !== undefined) listing.title = requiredText(body.title, 'Title', TITLE_MAX_LENGTH);
+  if (body.description !== undefined) listing.description = longText(body.description, 'Description', { required: true });
+  if (body.condition !== undefined) listing.condition = requiredText(body.condition, 'Condition', CONDITION_MAX_LENGTH);
+  if (body.rentalPrice !== undefined) listing.rentalPrice = rentalPriceValue(body.rentalPrice);
+  if (body.rentalPeriod !== undefined) listing.rentalPeriod = oneOf(body.rentalPeriod, RENTAL_PERIODS, 'Rental period');
+  if (body.categoryId !== undefined) listing.categoryId = categoryIdValue(body.categoryId);
+
+  const specifications = (value) => longText(value, 'Specifications', { required: false });
+  const vehicle = detailChanges(body.vehicle, 'Vehicle details', UPDATABLE_VEHICLE_FIELDS, {
+    vehicleType: (value) => oneOf(value, VEHICLE_TYPES, 'Vehicle type'),
+    makeModel: (value) => requiredText(value, 'Make and model', MAKE_MODEL_MAX_LENGTH),
+    specifications,
+  });
+  const equipment = detailChanges(body.equipment, 'Equipment details', UPDATABLE_EQUIPMENT_FIELDS, {
+    equipmentType: (value) => oneOf(value, EQUIPMENT_TYPES, 'Equipment type'),
+    specifications,
+  });
+
+  if (Object.keys(listing).length === 0 && !vehicle && !equipment) {
+    throw new RentalValidationError(
+      `Provide at least one field to update: ${UPDATABLE_LISTING_FIELDS.join(', ')}, ` +
+        `vehicle (${UPDATABLE_VEHICLE_FIELDS.join(', ')}) or equipment (${UPDATABLE_EQUIPMENT_FIELDS.join(', ')}).`
+    );
+  }
+
+  return { listing, vehicle, equipment };
+}
+
+// Pickup location fields; they live on the listing's vehicle details (name + coordinates) or equipment details (name only)
+const LOCATION_FIELDS = ['pickupLocationName', 'latitude', 'longitude'];
+
+/**
+ * Validate and normalise a pickup location update body (partial: only the fields sent are changed)
+ * Uses the same rules as rental creation. Every location column is required in the schema, so null is rejected.
+ * @param {*} body - parsed JSON body
+ * @returns {Object} only the fields to change; coordinates as 7-decimal text, e.g. { latitude: '6.7146683' }
+ * @throws {RentalValidationError} with a user-facing message
+ */
+export function validateUpdateLocationInput(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RentalValidationError('Request body must be a JSON object.');
+  }
+
+  const changes = {};
+  if (body.pickupLocationName !== undefined) changes.pickupLocationName = pickupLocation(body.pickupLocationName);
+  if (body.latitude !== undefined) changes.latitude = coordinate(body.latitude, 'Latitude', 90);
+  if (body.longitude !== undefined) changes.longitude = coordinate(body.longitude, 'Longitude', 180);
+
+  if (Object.keys(changes).length === 0) {
+    throw new RentalValidationError(`Provide at least one field to update: ${LOCATION_FIELDS.join(', ')}.`);
+  }
+  // Same rule as create; a pair that only becomes 0,0 together with a stored coordinate is checked in updateLocation
+  if (Number(changes.latitude) === 0 && Number(changes.longitude) === 0) {
+    throw new RentalValidationError('Pickup location coordinates are required.');
+  }
+  return changes;
+}
+
+// Fields an asset update may change; anything else in the body (id, rentalListingId, createdAt, ...) is ignored
+const UPDATABLE_ASSET_FIELDS = ['assetIdentifier', 'status', 'notes'];
+
+/**
+ * Validate and normalise an asset update body (partial: any of assetIdentifier, status, notes)
+ * A field that is left out is not changed. Uses the same rules as rental creation.
+ * @param {*} body - parsed JSON body
+ * @returns {Object} only the fields to change, e.g. { status: 'MAINTENANCE' }
+ * @throws {RentalValidationError} with a user-facing message
+ */
+export function validateUpdateAssetInput(body) {
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new RentalValidationError('Request body must be a JSON object.');
+  }
+  if (!UPDATABLE_ASSET_FIELDS.some((field) => body[field] !== undefined)) {
+    throw new RentalValidationError(`Provide at least one field to update: ${UPDATABLE_ASSET_FIELDS.join(', ')}.`);
+  }
+
+  const changes = {};
+  if (body.assetIdentifier !== undefined) {
+    changes.assetIdentifier = assetIdentifierValue(body.assetIdentifier, '');
+  }
+  if (body.status !== undefined) {
+    changes.status = assetStatusValue(body.status, '');
+  }
+  if (body.notes !== undefined) {
+    changes.notes = assetNotesValue(body.notes, '');
+  }
+  return changes;
 }
 
 // Only the fields the rental feed card and map need (UNI-307 database optimization).
@@ -334,6 +488,42 @@ const rentalDetailSelect = {
   },
 };
 
+/**
+ * Load a category inside a transaction and check that listings can use it
+ * @returns {{ id: number }}
+ * @throws {RentalValidationError} when it does not exist, is not a RENTAL category or is inactive
+ */
+async function findRentalCategory(tx, categoryId) {
+  const category = await tx.category.findUnique({
+    where: { id: categoryId },
+    select: { id: true, type: true, isActive: true },
+  });
+  if (!category || category.type !== 'RENTAL' || !category.isActive) {
+    throw new RentalValidationError('categoryId must refer to an active rental category.');
+  }
+  return category;
+}
+
+/**
+ * Load a listing inside a transaction and check that the provider owns it
+ * @returns {{ id: number, providerId: number, itemType: string }}
+ * @throws {RentalNotFoundError} when the listing does not exist
+ * @throws {RentalForbiddenError} with forbiddenMessage when another provider owns it
+ */
+async function findOwnedListing(tx, providerId, rentalId, forbiddenMessage) {
+  const listing = await tx.rentalListing.findUnique({
+    where: { id: rentalId },
+    select: { id: true, providerId: true, itemType: true },
+  });
+  if (!listing) {
+    throw new RentalNotFoundError(`Rental with ID ${rentalId} was not found.`);
+  }
+  if (listing.providerId !== providerId) {
+    throw new RentalForbiddenError(forbiddenMessage);
+  }
+  return listing;
+}
+
 class RentalService {
   /**
    * Create a rental listing with its vehicle/equipment details and every physical asset, all or nothing
@@ -345,13 +535,7 @@ class RentalService {
   async createRental(providerId, input) {
     // One interactive transaction: if any step throws, nothing written in it is kept
     return prisma.$transaction(async (tx) => {
-      const category = await tx.category.findUnique({
-        where: { id: input.categoryId },
-        select: { id: true, type: true, isActive: true },
-      });
-      if (!category || category.type !== 'RENTAL' || !category.isActive) {
-        throw new RentalValidationError('categoryId must refer to an active rental category.');
-      }
+      const category = await findRentalCategory(tx, input.categoryId);
 
       const listing = await tx.rentalListing.create({
         data: {
@@ -383,6 +567,104 @@ class RentalService {
   }
 
   /**
+   * Change some information of a rental listing owned by the provider, all or nothing
+   * Its physical assets, images, item type, status and pickup location are left as they are.
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {Object} changes - output of validateUpdateRentalInput
+   * @returns {Object} the updated rental, in the same shape as getRentalById
+   * @throws {RentalNotFoundError} when the listing does not exist
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalValidationError} for a category that cannot be used, or details that do not match the item type
+   */
+  async updateRental(providerId, rentalId, changes) {
+    // One interactive transaction: the checks and the update see the same data, and a failure changes nothing
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only update your own rental listings.');
+
+      // Details must match the listing's item type, which cannot change here
+      if (changes.vehicle && listing.itemType !== 'VEHICLE') {
+        throw new RentalValidationError('Vehicle details can only be updated on VEHICLE listings.');
+      }
+      if (changes.equipment && listing.itemType !== 'EQUIPMENT') {
+        throw new RentalValidationError('Equipment details can only be updated on EQUIPMENT listings.');
+      }
+
+      if (changes.listing.categoryId !== undefined) {
+        await findRentalCategory(tx, changes.listing.categoryId);
+      }
+
+      const updated = await tx.rentalListing.update({
+        where: { id: listing.id },
+        data: {
+          ...changes.listing,
+          ...(changes.vehicle && { vehicleDetail: { update: changes.vehicle } }),
+          ...(changes.equipment && { equipmentDetail: { update: changes.equipment } }),
+        },
+        select: rentalDetailSelect,
+      });
+
+      return toDetailItem(updated);
+    });
+  }
+
+  /**
+   * Change the pickup location (name and/or map coordinates) of a rental listing owned by the provider
+   * VEHICLE listings keep a name and coordinates, EQUIPMENT listings only a name, OTHER listings have no location.
+   * Nothing else about the listing (information, assets, images) is changed.
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {Object} changes - output of validateUpdateLocationInput
+   * @returns {Object} the updated rental, in the same shape as getRentalById
+   * @throws {RentalNotFoundError} when the listing does not exist
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalValidationError} when the listing cannot hold the fields sent, or the coordinates would become 0,0
+   * @throws {RentalConflictError} when the listing has no location details row to update
+   */
+  async updateLocation(providerId, rentalId, changes) {
+    // One interactive transaction: the checks and the update see the same data, and a failure changes nothing
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only update your own rental listings.');
+
+      if (listing.itemType === 'OTHER') {
+        throw new RentalValidationError('This listing has no pickup location to update.');
+      }
+      const changesCoordinates = changes.latitude !== undefined || changes.longitude !== undefined;
+      if (listing.itemType === 'EQUIPMENT' && changesCoordinates) {
+        throw new RentalValidationError('Equipment listings have no map coordinates; only pickupLocationName can be updated.');
+      }
+
+      const relation = listing.itemType === 'VEHICLE' ? 'vehicleDetail' : 'equipmentDetail';
+      const current = await tx.rentalListing.findUnique({
+        where: { id: listing.id },
+        select: {
+          [relation]: { select: relation === 'vehicleDetail' ? { latitude: true, longitude: true } : { pickupLocationName: true } },
+        },
+      });
+      if (!current?.[relation]) {
+        throw new RentalConflictError('This listing has no pickup location details to update.');
+      }
+
+      // A partial change keeps the other coordinate, so check the pair the listing will end up with (same rule as create)
+      if (changesCoordinates) {
+        const latitude = Number(changes.latitude ?? current.vehicleDetail.latitude);
+        const longitude = Number(changes.longitude ?? current.vehicleDetail.longitude);
+        if (latitude === 0 && longitude === 0) {
+          throw new RentalValidationError('Pickup location coordinates are required.');
+        }
+      }
+
+      const updated = await tx.rentalListing.update({
+        where: { id: listing.id },
+        data: { [relation]: { update: changes } },
+        select: rentalDetailSelect,
+      });
+
+      return toDetailItem(updated);
+    });
+  }
+
+  /**
    * Add physical assets to an existing rental listing owned by the provider, all or nothing
    * @param {number} providerId - the authenticated user's provider profile id
    * @param {number} rentalId - positive whole number (validated by the controller)
@@ -396,16 +678,7 @@ class RentalService {
   async addAssets(providerId, rentalId, assets) {
     // One interactive transaction: the checks and the insert see the same data, and a failure keeps nothing
     return prisma.$transaction(async (tx) => {
-      const listing = await tx.rentalListing.findUnique({
-        where: { id: rentalId },
-        select: { id: true, providerId: true },
-      });
-      if (!listing) {
-        throw new RentalNotFoundError(`Rental with ID ${rentalId} was not found.`);
-      }
-      if (listing.providerId !== providerId) {
-        throw new RentalForbiddenError('You can only add assets to your own rental listings.');
-      }
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only add assets to your own rental listings.');
 
       const existing = await tx.rentalAsset.findMany({
         where: { rentalListingId: listing.id },
@@ -419,9 +692,9 @@ class RentalService {
       }
 
       // Same matching as within a request: case and surrounding spaces do not make an identifier different
-      const usedIdentifiers = new Set(existing.map((asset) => asset.assetIdentifier.trim().toLowerCase()));
+      const usedIdentifiers = new Set(existing.map((asset) => identifierKey(asset.assetIdentifier)));
       assets.forEach((asset, index) => {
-        if (usedIdentifiers.has(asset.assetIdentifier.toLowerCase())) {
+        if (usedIdentifiers.has(identifierKey(asset.assetIdentifier))) {
           throw new RentalConflictError(
             `Asset ${index + 1}: Asset identifier "${asset.assetIdentifier}" is already used by another asset of this listing.`
           );
@@ -438,6 +711,103 @@ class RentalService {
         where: { rentalListingId: listing.id, id: { notIn: existing.map((asset) => asset.id) } },
         select: assetSelect,
         orderBy: [{ id: 'asc' }],
+      });
+    });
+  }
+
+  /**
+   * Change some fields of one physical asset of a rental listing owned by the provider
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {number} assetId - positive whole number (validated by the controller)
+   * @param {Object} changes - output of validateUpdateAssetInput
+   * @returns {Object} the updated asset
+   * @throws {RentalNotFoundError} when the listing does not exist, or the asset is not one of its assets
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalConflictError} when the new identifier is already used by another asset of the listing
+   */
+  async updateAsset(providerId, rentalId, assetId, changes) {
+    // One interactive transaction, so the duplicate check and the update see the same assets
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only update assets of your own rental listings.');
+
+      // Looked up within the listing, so an asset of another listing is reported as not found
+      const asset = await tx.rentalAsset.findFirst({
+        where: { id: assetId, rentalListingId: listing.id },
+        select: { id: true },
+      });
+      if (!asset) {
+        throw new RentalNotFoundError(`Asset with ID ${assetId} was not found in rental ${rentalId}.`);
+      }
+
+      if (changes.assetIdentifier !== undefined) {
+        // Every other asset of the listing; the asset's own current identifier is never a duplicate of itself
+        const others = await tx.rentalAsset.findMany({
+          where: { rentalListingId: listing.id, id: { not: asset.id } },
+          select: { assetIdentifier: true },
+        });
+        const key = identifierKey(changes.assetIdentifier);
+        if (others.some((other) => identifierKey(other.assetIdentifier) === key)) {
+          throw new RentalConflictError(
+            `Asset identifier "${changes.assetIdentifier}" is already used by another asset of this listing.`
+          );
+        }
+      }
+
+      return tx.rentalAsset.update({
+        where: { id: asset.id },
+        data: changes,
+        select: assetSelect,
+      });
+    });
+  }
+
+  /**
+   * Delete one physical asset of a rental listing owned by the provider
+   * Refused (nothing deleted) when the asset is referenced by any booking, or when it is the listing's only asset:
+   * RentalBooking.rentalAssetId is onDelete: SetNull, so deleting a booked asset would silently unassign those
+   * bookings and lose their history, and a listing is created with at least one asset. Retiring the asset
+   * (status RETIRED) is the alternative in both cases.
+   * @param {number} providerId - the authenticated user's provider profile id
+   * @param {number} rentalId - positive whole number (validated by the controller)
+   * @param {number} assetId - positive whole number (validated by the controller)
+   * @returns {Object} the deleted asset
+   * @throws {RentalNotFoundError} when the listing does not exist, or the asset is not one of its assets
+   * @throws {RentalForbiddenError} when the listing belongs to another provider
+   * @throws {RentalConflictError} when the asset has bookings or is the listing's last asset
+   */
+  async deleteAsset(providerId, rentalId, assetId) {
+    // One interactive transaction, so the checks and the delete see the same data, and a failure keeps the asset
+    return prisma.$transaction(async (tx) => {
+      const listing = await findOwnedListing(tx, providerId, rentalId, 'You can only delete assets of your own rental listings.');
+
+      // Looked up within the listing, so an asset of another listing is reported as not found
+      const asset = await tx.rentalAsset.findFirst({
+        where: { id: assetId, rentalListingId: listing.id },
+        select: { id: true },
+      });
+      if (!asset) {
+        throw new RentalNotFoundError(`Asset with ID ${assetId} was not found in rental ${rentalId}.`);
+      }
+
+      // Any booking, in any status: past bookings keep the asset as part of their history
+      const bookingCount = await tx.rentalBooking.count({ where: { rentalAssetId: asset.id } });
+      if (bookingCount > 0) {
+        throw new RentalConflictError(
+          'This asset has bookings and cannot be deleted. Set its status to RETIRED to stop it being rented.'
+        );
+      }
+
+      const assetCount = await tx.rentalAsset.count({ where: { rentalListingId: listing.id } });
+      if (assetCount <= 1) {
+        throw new RentalConflictError(
+          "A rental listing must keep at least one physical asset. Set this asset's status to RETIRED instead."
+        );
+      }
+
+      return tx.rentalAsset.delete({
+        where: { id: asset.id },
+        select: assetSelect,
       });
     });
   }
