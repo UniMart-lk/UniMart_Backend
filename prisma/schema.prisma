@@ -371,12 +371,37 @@ model RentalAsset {
   createdAt       DateTime    @default(now()) @map("created_at")
 
   // Relationships
-  rentalListing RentalListing   @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
+  rentalListing RentalListing         @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
   bookings      RentalBooking[]
+  blackouts     RentalAssetBlackout[]
 
   @@index([rentalListingId])
   @@index([status])
   @@map("rental_assets")
+}
+
+// A period when one physical asset cannot be rented (maintenance, repair, personal use, ...), set by the
+// listing's provider (UNI-306). Kept apart from RentalBooking: a blackout is not a booking, has no renter and
+// never changes booking records. Blocking a whole listing means one blackout per asset.
+// Dates are exact instants stored in UTC, half-open [startDate, endDate) like bookings, so two periods overlap when
+// existing.startDate < requested.endDate AND existing.endDate > requested.startDate.
+// startDate < endDate and non-overlapping periods per asset are enforced by the API (MySQL/TiDB cannot express
+// either reliably as a constraint).
+model RentalAssetBlackout {
+  id            Int      @id @default(autoincrement())
+  rentalAssetId Int      @map("rental_asset_id")
+  startDate     DateTime @map("start_date")
+  endDate       DateTime @map("end_date")
+  reason        String   @db.VarChar(255)
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  // Relationships: removing an asset (or its listing) removes its blackout periods
+  rentalAsset RentalAsset @relation(fields: [rentalAssetId], references: [id], onDelete: Cascade)
+
+  // Overlap checks and calendars read one asset's periods by date: asset first, then the range
+  @@index([rentalAssetId, startDate, endDate])
+  @@map("rental_asset_blackouts")
 }
 
 model RentalVehicleDetail {
