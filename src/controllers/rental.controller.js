@@ -12,6 +12,12 @@ import rentalService, {
 } from '../services/rental.service.js';
 import rentalSearchService, { validateSearchQuery } from '../services/rentalSearch.service.js';
 import rentalCalendarService, { validateCalendarRequest } from '../services/rentalCalendar.service.js';
+import rentalBlackoutService, {
+  parseBlackoutId,
+  parseListingId,
+  validateCreateBlackoutInput,
+  validateListBlackoutsQuery,
+} from '../services/rentalBlackout.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -155,6 +161,176 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while loading the rental calendar',
+      });
+    }
+  }
+
+  /**
+   * Handle creating a blackout period for one asset of the provider's listing (UNI-306)
+   * POST /api/rentals/listings/:id/blackout-dates  { assetId, startDate, endDate, reason } (authenticated owner)
+   */
+  async createBlackout(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage blackout dates.',
+        });
+      }
+
+      const rentalId = parseListingId(req.params.id);
+      const input = validateCreateBlackoutInput(req.body);
+      const blackout = await rentalBlackoutService.createBlackout(providerId, rentalId, input);
+
+      return res.status(201).json({
+        status: 'success',
+        message: 'Blackout period created successfully.',
+        data: { rentalId, blackout },
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to create blackout period:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while creating the blackout period',
+      });
+    }
+  }
+
+  /**
+   * Handle listing the blackout periods of the provider's listing (UNI-306)
+   * GET /api/rentals/listings/:id/blackout-dates?from&to&assetId (authenticated owner)
+   */
+  async listBlackouts(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage blackout dates.',
+        });
+      }
+
+      const rentalId = parseListingId(req.params.id);
+      const filters = validateListBlackoutsQuery(req.query);
+      const result = await rentalBlackoutService.listBlackouts(providerId, rentalId, filters);
+
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to load blackout periods:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading blackout periods',
+      });
+    }
+  }
+
+  /**
+   * Handle removing a blackout period of the provider's listing (UNI-306)
+   * DELETE /api/rentals/listings/:id/blackout-dates/:blackoutId (authenticated owner)
+   */
+  async deleteBlackout(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to manage blackout dates.',
+        });
+      }
+
+      const rentalId = parseListingId(req.params.id);
+      const blackoutId = parseBlackoutId(req.params.blackoutId);
+      const blackout = await rentalBlackoutService.deleteBlackout(providerId, rentalId, blackoutId);
+
+      return res.status(200).json({
+        status: 'success',
+        message: 'Blackout period deleted successfully.',
+        data: { rentalId, blackout },
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalConflictError) {
+        return res.status(409).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to delete blackout period:', error);
+
+      // Database unreachable, or the transaction could not start / timed out (P2028)
+      if (
+        error instanceof Prisma.PrismaClientInitializationError ||
+        (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2028')
+      ) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while deleting the blackout period',
       });
     }
   }

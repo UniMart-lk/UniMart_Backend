@@ -506,11 +506,12 @@ async function findRentalCategory(tx, categoryId) {
 
 /**
  * Load a listing inside a transaction and check that the provider owns it
+ * (also used by the blackout service, so every listing-owner endpoint applies the same rule)
  * @returns {{ id: number, providerId: number, itemType: string }}
  * @throws {RentalNotFoundError} when the listing does not exist
  * @throws {RentalForbiddenError} with forbiddenMessage when another provider owns it
  */
-async function findOwnedListing(tx, providerId, rentalId, forbiddenMessage) {
+export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessage) {
   const listing = await tx.rentalListing.findUnique({
     where: { id: rentalId },
     select: { id: true, providerId: true, itemType: true },

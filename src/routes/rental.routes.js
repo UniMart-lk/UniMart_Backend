@@ -13,6 +13,9 @@ router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 // Authenticated routes
 router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
 router.get('/listings/:id/availability', authenticate, (req, res) => rentalController.getAvailabilityCalendar(req, res));
+router.get('/listings/:id/blackout-dates', authenticate, (req, res) => rentalController.listBlackouts(req, res));
+router.post('/listings/:id/blackout-dates', authenticate, (req, res) => rentalController.createBlackout(req, res));
+router.delete('/listings/:id/blackout-dates/:blackoutId', authenticate, (req, res) => rentalController.deleteBlackout(req, res));
 router.patch('/:id', authenticate, (req, res) => rentalController.updateRental(req, res));
 router.patch('/:id/location', authenticate, (req, res) => rentalController.updateRentalLocation(req, res));
 router.post('/:id/assets', authenticate, (req, res) => rentalController.addRentalAssets(req, res));
