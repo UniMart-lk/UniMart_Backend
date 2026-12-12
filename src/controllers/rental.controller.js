@@ -10,6 +10,7 @@ import rentalService, {
   validateUpdateLocationInput,
   validateUpdateRentalInput,
 } from '../services/rental.service.js';
+import rentalSearchService, { validateSearchQuery } from '../services/rentalSearch.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -70,6 +71,41 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while loading rentals',
+      });
+    }
+  }
+
+  /**
+   * Handle rental search (UNI-305): filters, date availability and ranking
+   * GET /api/rentals/search?startDate&endDate&type&categoryId&vehicleType&equipmentType&minPrice&maxPrice
+   *   &minRating&latitude&longitude&sortBy&order&page&limit
+   */
+  async searchRentals(req, res) {
+    try {
+      const options = validateSearchQuery(req.query);
+      const result = await rentalSearchService.searchRentals(options);
+
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to search rentals:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while searching rentals',
       });
     }
   }
