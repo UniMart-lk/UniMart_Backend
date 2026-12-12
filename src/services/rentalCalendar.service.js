@@ -75,10 +75,17 @@ export function validateCalendarRequest(idParam, query = {}) {
 
 // ---------- days in a time zone ----------
 
-// Offset (ms) of `timeZone` from UTC at the given instant
-function timeZoneOffsetMs(instantMs, timeZone) {
-  const parts = Object.fromEntries(
-    new Intl.DateTimeFormat('en-US', {
+// One formatter per time zone, reused: creating an Intl.DateTimeFormat is far slower than using one, and a month
+// needs over a hundred offset lookups. Formatters hold no per-call state, so reuse cannot change a result.
+// Only validated zone names reach this; the cache is cleared if it ever grows past the limit.
+const wallClockFormatters = new Map();
+const WALL_CLOCK_FORMATTER_LIMIT = 100;
+
+function wallClockFormatter(timeZone) {
+  let formatter = wallClockFormatters.get(timeZone);
+  if (!formatter) {
+    if (wallClockFormatters.size >= WALL_CLOCK_FORMATTER_LIMIT) wallClockFormatters.clear();
+    formatter = new Intl.DateTimeFormat('en-US', {
       timeZone,
       hourCycle: 'h23',
       year: 'numeric',
@@ -87,7 +94,16 @@ function timeZoneOffsetMs(instantMs, timeZone) {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
-    })
+    });
+    wallClockFormatters.set(timeZone, formatter);
+  }
+  return formatter;
+}
+
+// Offset (ms) of `timeZone` from UTC at the given instant
+function timeZoneOffsetMs(instantMs, timeZone) {
+  const parts = Object.fromEntries(
+    wallClockFormatter(timeZone)
       .formatToParts(new Date(instantMs))
       .map((part) => [part.type, part.value])
   );
