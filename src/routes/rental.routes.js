@@ -12,6 +12,7 @@ router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 
 // Authenticated routes
 router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
+router.get('/listings/:id/availability', authenticate, (req, res) => rentalController.getAvailabilityCalendar(req, res));
 router.patch('/:id', authenticate, (req, res) => rentalController.updateRental(req, res));
 router.patch('/:id/location', authenticate, (req, res) => rentalController.updateRentalLocation(req, res));
 router.post('/:id/assets', authenticate, (req, res) => rentalController.addRentalAssets(req, res));

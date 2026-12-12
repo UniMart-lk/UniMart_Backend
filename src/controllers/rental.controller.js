@@ -11,6 +11,7 @@ import rentalService, {
   validateUpdateRentalInput,
 } from '../services/rental.service.js';
 import rentalSearchService, { validateSearchQuery } from '../services/rentalSearch.service.js';
+import rentalCalendarService, { validateCalendarRequest } from '../services/rentalCalendar.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -106,6 +107,54 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while searching rentals',
+      });
+    }
+  }
+
+  /**
+   * Handle the provider's monthly availability calendar of a listing (UNI-306)
+   * GET /api/rentals/listings/:id/availability?month=12&year=2026&timeZone=Asia/Colombo (authenticated owner)
+   */
+  async getAvailabilityCalendar(req, res) {
+    try {
+      const providerId = req.user?.providerProfile?.id;
+      if (!providerId) {
+        return res.status(403).json({
+          status: 'error',
+          message: 'You need a provider profile to view rental calendars.',
+        });
+      }
+
+      const request = validateCalendarRequest(req.params.id, req.query);
+      const calendar = await rentalCalendarService.getAvailabilityCalendar(providerId, request);
+
+      return res.status(200).json({
+        status: 'success',
+        data: calendar,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalForbiddenError) {
+        return res.status(403).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to load rental calendar:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading the rental calendar',
       });
     }
   }
