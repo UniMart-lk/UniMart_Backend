@@ -132,6 +132,23 @@ export function validateListBlackoutsQuery(query = {}) {
 // Periods overlapping [start, end): existing.startDate < end AND existing.endDate > start
 const overlapsWhere = (start, end) => ({ startDate: { lt: end }, endDate: { gt: start } });
 
+/**
+ * Returns the ids (as a Set) of the given assets that have a blackout period
+ * overlapping the half-open window [start, end). Periods that only touch the
+ * window (one ends exactly when the other starts) do not overlap.
+ *
+ * `client` is the Prisma client or a transaction client, so callers such as
+ * booking creation can run this inside their own transaction.
+ */
+export async function findBlackedOutAssetIds(client, assetIds, start, end) {
+  if (!Array.isArray(assetIds) || assetIds.length === 0) return new Set();
+  const rows = await client.rentalAssetBlackout.findMany({
+    where: { rentalAssetId: { in: assetIds }, ...overlapsWhere(start, end) },
+    select: { rentalAssetId: true },
+  });
+  return new Set(rows.map((row) => row.rentalAssetId));
+}
+
 const assetSummarySelect = { id: true, assetIdentifier: true, status: true };
 const blackoutSelect = {
   id: true,
