@@ -526,6 +526,10 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
 }
 
 class RentalService {
+  async getMyListings(userId) {
+    return [];
+  }
+
   /**
    * Create a rental listing with its vehicle/equipment details and every physical asset, all or nothing
    * @param {number} providerId - the authenticated user's provider profile id
