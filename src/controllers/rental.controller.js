@@ -36,16 +36,29 @@ function parseRentalIdParam(value) {
 }
 
 class RentalController {
+  /**
+   * Handle fetching authenticated user's rental listings
+   * GET /api/rentals/my-listings
+   */
   async getMyListings(req, res) {
-    const userId = req.user?.id;
-    if (!userId || req.user?.role !== 'PROVIDER') {
-      return res.status(403).json({
+    try {
+      const userId = req.user?.id;
+      if (!userId || req.user?.role !== 'PROVIDER') {
+        return res.status(403).json({
+          status: 'error',
+          message: 'A provider account is required to view your rental listings.',
+        });
+      }
+
+      const listings = await rentalService.getMyListings(userId);
+      return res.status(200).json({ status: 'success', data: listings });
+    } catch (error) {
+      console.error('Failed to retrieve provider rental listings:', error);
+      return res.status(500).json({
         status: 'error',
-        message: 'A provider account is required to view your rental listings.',
+        message: 'Failed to retrieve your rental listings.',
       });
     }
-    const listings = await rentalService.getMyListings(userId);
-    return res.status(200).json({ status: 'success', data: listings });
   }
 
   /**
