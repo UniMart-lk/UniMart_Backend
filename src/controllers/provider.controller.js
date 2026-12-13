@@ -156,7 +156,25 @@ class ProviderController {
         message: 'A provider account is required to view this dashboard.',
       });
     }
-    return res.status(200).json({ status: 'success', data: {} });
+    const provider = await prisma.providerProfile.findUnique({
+      where: { userId },
+      select: {
+        id: true,
+        reviewsReceived: {
+          where: { status: 'PUBLISHED' },
+          orderBy: { createdAt: 'desc' },
+          select: {
+            id: true,
+            rating: true,
+            comment: true,
+            transactionType: true,
+            transactionId: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+    return res.status(200).json({ status: 'success', data: { provider } });
   }
 
   /**
