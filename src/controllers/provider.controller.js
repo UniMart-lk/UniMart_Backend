@@ -237,7 +237,19 @@ class ProviderController {
         itemName: itemTitles.get(review.transactionId) || (isRental ? 'Rental' : 'Marketplace item'),
       };
     });
-    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, reviews } });
+    const averageRating = reviews.length
+      ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length
+      : 0;
+    return res.status(200).json({
+      status: 'success',
+      data: {
+        listingsCount,
+        rentalsCount,
+        rating: Number(averageRating.toFixed(1)),
+        totalReviews: reviews.length,
+        reviews,
+      },
+    });
   }
 
   /**
