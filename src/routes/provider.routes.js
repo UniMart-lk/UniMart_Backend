@@ -11,6 +11,7 @@ router.post('/register', (req, res) => providerController.registerProvider(req, 
 router.post('/verify', authenticate, (req, res) => providerController.submitVerification(req, res));
 router.put('/verify', authenticate, (req, res) => providerController.submitVerification(req, res));
 
+// Authenticated provider profile
 router.get('/profile', authenticate, (req, res) => providerController.getMyProviderProfile(req, res));
 router.get('/dashboard', authenticate, (req, res) => providerController.getMyDashboard(req, res));
 
