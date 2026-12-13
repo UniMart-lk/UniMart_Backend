@@ -185,6 +185,12 @@ class ProviderController {
         },
       },
     });
+    if (!provider) {
+      return res.status(404).json({
+        status: 'error',
+        message: 'Provider profile not found for this account.',
+      });
+    }
     return res.status(200).json({ status: 'success', data: { provider } });
   }
 
