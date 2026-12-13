@@ -258,6 +258,7 @@ class ProviderController {
         },
       });
     } catch (error) {
+      console.error('Failed to retrieve provider dashboard:', error);
       return res.status(500).json({
         status: 'error',
         message: 'Failed to retrieve your provider dashboard.',
