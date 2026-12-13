@@ -10,6 +10,9 @@ router.get('/', (req, res) => rentalController.getRentalFeed(req, res));
 router.get('/search', (req, res) => rentalController.searchRentals(req, res));
 router.get('/my-listings', authenticate, (req, res) => rentalController.getMyListings(req, res));
 router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
+// Renter-facing extras of the details screen: free units per day, and the provider's published reviews
+router.get('/:id/availability', (req, res) => rentalController.getPublicAvailability(req, res));
+router.get('/:id/reviews', (req, res) => rentalController.getRentalReviews(req, res));
 
 // Authenticated routes
 router.post('/', authenticate, (req, res) => rentalController.createRental(req, res));
