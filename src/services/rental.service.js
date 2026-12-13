@@ -532,7 +532,12 @@ class RentalService {
       select: { id: true },
     });
     if (!provider) return [];
-    return [];
+    const listings = await prisma.rentalListing.findMany({
+      where: { providerId: provider.id },
+      select: rentalDetailSelect,
+      orderBy: { createdAt: 'desc' },
+    });
+    return listings;
   }
 
   /**
