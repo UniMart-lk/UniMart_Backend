@@ -187,6 +187,37 @@ class MarketplaceController {
   }
 
   /**
+   * Handle fetching buyer candidates for a listing
+   * GET /api/marketplace/:id/buyers
+   */
+  async getBuyerCandidates(req, res) {
+    try {
+      const id = Number(req.params.id);
+      const userId = req.user?.id;
+
+      if (!id) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID is required.',
+        });
+      }
+
+      const candidates = await marketplaceService.getProductBuyersCandidates(id, userId);
+
+      return res.status(200).json({
+        status: 'success',
+        data: candidates,
+      });
+    } catch (error) {
+      console.error('Failed to retrieve buyer candidates:', error);
+      return res.status(400).json({
+        status: 'error',
+        message: error.message || 'Failed to retrieve buyer candidates.',
+      });
+    }
+  }
+
+  /**
    * Handle updating product status
    * PATCH /api/marketplace/:id/status
    */
@@ -194,7 +225,7 @@ class MarketplaceController {
     try {
       const id = Number(req.params.id);
       const userId = req.user?.id;
-      const { status } = req.body;
+      const { status, buyerId } = req.body;
 
       if (!id || !status) {
         return res.status(400).json({
@@ -203,7 +234,7 @@ class MarketplaceController {
         });
       }
 
-      const updated = await marketplaceService.updateProductStatus(id, userId, status);
+      const updated = await marketplaceService.updateProductStatus(id, userId, status, buyerId);
 
       return res.status(200).json({
         status: 'success',

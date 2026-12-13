@@ -31,10 +31,11 @@ const marketplaceProductSelect = {
   price: true,
   location: true,
   status: true,
+  buyerId: true,
+  soldAt: true,
   details: true,
   locationDetails: true,
   allowNegotiation: true,
-  reviews: true,
   viewsCount: true,
   inquiriesCount: true,
   createdAt: true,
@@ -72,6 +73,29 @@ const marketplaceProductSelect = {
               profilePictureUrl: true,
               university: true,
               userType: true,
+            },
+          },
+        },
+      },
+      reviewsReceived: {
+        where: { status: 'PUBLISHED' },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          rating: true,
+          comment: true,
+          transactionType: true,
+          createdAt: true,
+          user: {
+            select: {
+              id: true,
+              email: true,
+              userProfile: {
+                select: {
+                  fullName: true,
+                  profilePictureUrl: true,
+                },
+              },
             },
           },
         },
@@ -131,8 +155,8 @@ class MarketplaceService {
       const condArray = Array.isArray(conditions)
         ? conditions
         : typeof conditions === 'string'
-        ? conditions.split(',').map((c) => c.trim())
-        : [];
+          ? conditions.split(',').map((c) => c.trim())
+          : [];
 
       if (condArray.length > 0) {
         const mappedConditions = condArray
@@ -363,12 +387,90 @@ class MarketplaceService {
   }
 
   /**
+   * Get candidate buyers for a marketplace listing (chat participants first, then active buyers)
+   * @param {number} productId
+   * @param {number} userId
+   */
+  async getProductBuyersCandidates(productId, userId) {
+    const product = await prisma.marketplaceProduct.findUnique({
+      where: { id: productId },
+      include: { provider: true },
+    });
+
+    if (!product) {
+      throw new Error('Product not found.');
+    }
+
+    if (product.provider.userId !== userId) {
+      throw new Error('You do not have permission to view buyer candidates for this product.');
+    }
+
+    const conversations = await prisma.conversation.findMany({
+      where: {
+        itemType: 'MARKETPLACE',
+        itemId: productId,
+        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+      },
+      include: {
+        participantOne: { select: { id: true, email: true, userProfile: { select: { fullName: true, profilePictureUrl: true } } } },
+        participantTwo: { select: { id: true, email: true, userProfile: { select: { fullName: true, profilePictureUrl: true } } } },
+      },
+      orderBy: { lastMessageAt: 'desc' },
+    });
+
+    const seenIds = new Set([userId]);
+    const candidates = [];
+
+    for (const conv of conversations) {
+      const other = conv.participantOneId === userId ? conv.participantTwo : conv.participantOne;
+      if (other && !seenIds.has(other.id)) {
+        seenIds.add(other.id);
+        candidates.push({
+          id: other.id,
+          name: other.userProfile?.fullName || other.email?.split('@')[0] || 'Buyer',
+          email: other.email,
+          avatar: other.userProfile?.profilePictureUrl || null,
+          fromChat: true,
+        });
+      }
+    }
+
+    const otherUsers = await prisma.user.findMany({
+      where: {
+        id: { notIn: Array.from(seenIds) },
+        status: 'ACTIVE',
+        role: { in: ['USER', 'PROVIDER'] },
+      },
+      select: {
+        id: true,
+        email: true,
+        userProfile: { select: { fullName: true, profilePictureUrl: true } },
+      },
+      take: 20,
+      orderBy: { id: 'desc' },
+    });
+
+    for (const u of otherUsers) {
+      candidates.push({
+        id: u.id,
+        name: u.userProfile?.fullName || u.email?.split('@')[0] || 'Buyer',
+        email: u.email,
+        avatar: u.userProfile?.profilePictureUrl || null,
+        fromChat: false,
+      });
+    }
+
+    return candidates;
+  }
+
+  /**
    * Update product status (e.g., mark as sold or available)
    * @param {number} id
    * @param {number} userId
    * @param {string} status - 'active' | 'sold' | 'AVAILABLE' | 'SOLD'
+   * @param {number} [buyerId] - Optional buyer user ID when marking as SOLD
    */
-  async updateProductStatus(id, userId, status) {
+  async updateProductStatus(id, userId, status, buyerId) {
     const product = await prisma.marketplaceProduct.findUnique({
       where: { id },
       include: { provider: true },
@@ -385,11 +487,46 @@ class MarketplaceService {
     const normalizedStatus =
       status?.toUpperCase() === 'SOLD' ? 'SOLD' : 'AVAILABLE';
 
+    let resolvedBuyerId = null;
+    if (normalizedStatus === 'SOLD' && buyerId !== undefined && buyerId !== null) {
+      const numericBuyerId = Number(buyerId);
+      if (!Number.isInteger(numericBuyerId) || numericBuyerId < 1) {
+        throw new Error('Invalid buyerId.');
+      }
+      if (numericBuyerId === userId) {
+        throw new Error('Seller cannot be marked as the buyer.');
+      }
+      const buyerExists = await prisma.user.findUnique({ where: { id: numericBuyerId } });
+      if (!buyerExists) {
+        throw new Error('Selected buyer does not exist.');
+      }
+      resolvedBuyerId = numericBuyerId;
+    }
+
     const updated = await prisma.marketplaceProduct.update({
       where: { id },
-      data: { status: normalizedStatus },
+      data: {
+        status: normalizedStatus,
+        buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
+        soldAt: normalizedStatus === 'SOLD' ? new Date() : null,
+      },
       select: marketplaceProductSelect,
     });
+
+    if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
+      await prisma.notification
+        .create({
+          data: {
+            recipientId: resolvedBuyerId,
+            type: 'SYSTEM',
+            title: 'Purchase Confirmed — Leave a Review',
+            content: `You purchased "${product.title}" from ${product.provider.displayName}. Share a review for their service!`,
+            referenceType: 'MARKETPLACE',
+            referenceId: product.id,
+          },
+        })
+        .catch((err) => console.warn('Notification create warning:', err.message));
+    }
 
     return toDetailedProduct(updated);
   }
@@ -442,6 +579,53 @@ class MarketplaceService {
 }
 
 /**
+ * Format a Date into a human-readable relative time string
+ */
+function formatRelativeTime(dateInput) {
+  if (!dateInput) return 'Recently';
+  const date = new Date(dateInput);
+  const diffMs = Date.now() - date.getTime();
+  const diffDays = Math.max(0, Math.floor(diffMs / (1000 * 60 * 60 * 24)));
+
+  if (diffDays === 0) return 'Today';
+  if (diffDays === 1) return '1 day ago';
+  if (diffDays < 7) return `${diffDays} days ago`;
+  const diffWeeks = Math.floor(diffDays / 7);
+  if (diffWeeks === 1) return '1 week ago';
+  if (diffWeeks < 5) return `${diffWeeks} weeks ago`;
+  const diffMonths = Math.floor(diffDays / 30);
+  if (diffMonths === 1) return '1 month ago';
+  if (diffMonths < 12) return `${diffMonths} months ago`;
+  const diffYears = Math.floor(diffDays / 365);
+  return diffYears === 1 ? '1 year ago' : `${diffYears} years ago`;
+}
+
+/**
+ * Map Review rows from `reviews` table (for the provider) into frontend review items
+ */
+function formatProviderReviews(reviewsReceived = []) {
+  if (!Array.isArray(reviewsReceived)) return [];
+
+  return reviewsReceived.map((rev) => {
+    const reviewerName =
+      rev.user?.userProfile?.fullName ||
+      rev.user?.email?.split('@')[0] ||
+      'Verified Buyer';
+
+    return {
+      id: String(rev.id),
+      name: reviewerName,
+      avatar: rev.user?.userProfile?.profilePictureUrl || null,
+      rating: Number(rev.rating) || 5,
+      date: formatRelativeTime(rev.createdAt),
+      comment: rev.comment || '',
+      verified: true,
+      transactionType: rev.transactionType || 'MARKETPLACE',
+    };
+  });
+}
+
+/**
  * Format a database product into the shape expected by frontend screens
  */
 function toDetailedProduct(product) {
@@ -450,8 +634,19 @@ function toDetailedProduct(product) {
   const isExternal = product.provider?.providerType === 'EXTERNAL_PROVIDER';
   const userProfile = product.provider?.user?.userProfile;
 
-  const reviewsList = Array.isArray(product.reviews) ? product.reviews : [];
-  const reviewsCountNumber = reviewsList.length > 0 ? reviewsList.length : product.provider?.totalReviews || 0;
+  // Reviews always belong to the provider's service, not individual second-hand items
+  const providerReviews = formatProviderReviews(product.provider?.reviewsReceived);
+  const reviewsCountNumber = providerReviews.length;
+
+  const computedRating =
+    reviewsCountNumber > 0
+      ? (
+        providerReviews.reduce((sum, r) => sum + Number(r.rating || 0), 0) /
+        reviewsCountNumber
+      ).toFixed(1)
+      : product.provider?.overallRating
+        ? Number(product.provider.overallRating).toFixed(1)
+        : '0.0';
 
   const rawStatus = (product.status || 'AVAILABLE').toLowerCase();
   const statusFormatted = rawStatus === 'available' ? 'active' : rawStatus;
@@ -467,11 +662,13 @@ function toDetailedProduct(product) {
     rawCondition: product.condition,
     location: product.location,
     status: statusFormatted,
+    buyerId: product.buyerId || null,
+    soldAt: product.soldAt || null,
     category: product.category?.name || 'General',
     categorySlug: product.category?.slug || '',
     images: images.length > 0 ? images : ['https://via.placeholder.com/300?text=No+Image'],
     providerType: isExternal ? 'external' : 'student',
-    rating: product.provider?.overallRating ? Number(product.provider.overallRating).toFixed(1) : '4.8',
+    rating: computedRating,
     reviewsCount: reviewsCountNumber.toString(),
     viewsCount: product.viewsCount || 0,
     inquiriesCount: product.inquiriesCount || 0,
@@ -481,14 +678,15 @@ function toDetailedProduct(product) {
       address: product.location,
       mapImage: 'https://images.unsplash.com/photo-1524661135-423995f22d0b?w=800&q=80',
     },
-    reviews: reviewsList,
+    reviews: providerReviews,
     provider: {
       id: product.provider?.id,
       name: product.provider?.displayName || userProfile?.fullName || 'Campus Seller',
       type: isExternal ? 'External Provider' : 'Student Provider',
       isVerified: product.provider?.verificationStatus === 'VERIFIED',
-      rating: product.provider?.overallRating ? Number(product.provider.overallRating).toFixed(1) : '4.8',
-      reviewsCount: product.provider?.totalReviews || reviewsCountNumber,
+      rating: computedRating,
+      reviewsCount: reviewsCountNumber,
+      reviews: providerReviews,
       avatar:
         userProfile?.profilePictureUrl ||
         (isExternal
