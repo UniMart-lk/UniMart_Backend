@@ -221,8 +221,8 @@ async function main() {
     include: { providerProfile: true },
   });
 
-  // 4. Seed Regular User
-  await prisma.user.upsert({
+  // 4. Seed Regular Users (Buyers/Renters)
+  const renterUser = await prisma.user.upsert({
     where: { email: 'renter@campus.ac.lk' },
     update: {},
     create: {
@@ -240,6 +240,32 @@ async function main() {
           faculty: 'Faculty of Arts',
           universityEmail: 'renter@campus.ac.lk',
           universityIdNumber: 'AR/2022/4512',
+          profilePictureUrl: 'https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=200&q=80',
+          isCompleted: true,
+        },
+      },
+    },
+  });
+
+  const buyer2User = await prisma.user.upsert({
+    where: { email: 'malithi@campus.ac.lk' },
+    update: {},
+    create: {
+      email: 'malithi@campus.ac.lk',
+      passwordHash: defaultPassword,
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      contactNumber: '+94771122334',
+      userProfile: {
+        create: {
+          fullName: 'Malithi Fernando',
+          userType: 'STUDENT',
+          university: 'Sabaragamuwa University of Sri Lanka',
+          faculty: 'Faculty of Applied Sciences',
+          universityEmail: 'malithi@campus.ac.lk',
+          universityIdNumber: 'AS/2022/019',
+          profilePictureUrl: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=200&q=80',
           isCompleted: true,
         },
       },
@@ -469,6 +495,29 @@ async function main() {
         },
       ],
     },
+    {
+      id: 5,
+      title: 'Scientific Calculator fx-991EX',
+      price: 6500,
+      condition: 'LIKE_NEW',
+      location: 'Faculty of Applied Sciences',
+      categoryId: electronicsCat.id,
+      providerId: dilshanUser.providerProfile.id,
+      description: 'Casio ClassWiz fx-991EX scientific calculator in mint condition. Allowed for university exams.',
+      details: [
+        { label: 'Brand', value: 'Casio' },
+        { label: 'Model', value: 'fx-991EX' },
+        { label: 'Condition', value: 'Like New' },
+      ],
+      locationDetails: {
+        address: 'Sabaragamuwa University, Belihuloya',
+        mapImage: 'https://images.unsplash.com/photo-1524661135-423995f22d0b?w=800&q=80',
+      },
+      images: [
+        { imageUrl: 'https://images.unsplash.com/photo-1611125832047-1d7ad1e8e48f?w=800&q=80', isPrimary: true },
+      ],
+      reviews: [],
+    },
   ];
 
   for (const prod of mockProducts) {
@@ -522,7 +571,113 @@ async function main() {
     }
   }
 
-  console.log('🎉 Seeding finished successfully! All 4 mock products are now in database.');
+  // 6. Seed Provider Service Reviews into `reviews` table
+  const buyer3User = await prisma.user.upsert({
+    where: { email: 'dineth@campus.ac.lk' },
+    update: {},
+    create: {
+      email: 'dineth@campus.ac.lk',
+      passwordHash: defaultPassword,
+      role: 'USER',
+      status: 'ACTIVE',
+      emailVerified: true,
+      contactNumber: '+94775566778',
+      userProfile: {
+        create: {
+          fullName: 'Dineth Wickramasinghe',
+          userType: 'STUDENT',
+          university: 'Sabaragamuwa University of Sri Lanka',
+          faculty: 'Faculty of Computing',
+          universityEmail: 'dineth@campus.ac.lk',
+          universityIdNumber: 'CO/2022/088',
+          profilePictureUrl: 'https://images.unsplash.com/photo-1570295999919-56ceb5ecca61?w=200&q=80',
+          isCompleted: true,
+        },
+      },
+    },
+  });
+
+  const providerReviewsSeed = [
+    {
+      userId: renterUser.id,
+      providerId: dilshanUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1001,
+      rating: 5,
+      comment: 'Very responsive and honest student seller. Smooth handover near the main library.',
+    },
+    {
+      userId: buyer2User.id,
+      providerId: dilshanUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1002,
+      rating: 5,
+      comment: 'Items are always exactly as described. Fast communication and fair prices.',
+    },
+    {
+      userId: buyer3User.id,
+      providerId: dilshanUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1007,
+      rating: 4,
+      comment: 'Polite seller and quick replies. Easy meetup at the faculty canteen.',
+    },
+    {
+      userId: renterUser.id,
+      providerId: kasunUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1003,
+      rating: 5,
+      comment: 'Trustworthy seller! Allowed full inspection before purchase and very punctual.',
+    },
+    {
+      userId: buyer2User.id,
+      providerId: kasunUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1004,
+      rating: 5,
+      comment: 'Great service and very helpful answering all technical questions.',
+    },
+    {
+      userId: renterUser.id,
+      providerId: nimalUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1005,
+      rating: 5,
+      comment: 'Friendly seller and very accommodating with pickup times.',
+    },
+    {
+      userId: buyer2User.id,
+      providerId: samanUser.providerProfile.id,
+      transactionType: 'MARKETPLACE',
+      transactionId: 1006,
+      rating: 5,
+      comment: 'Very reliable and helpful during pickup. Highly recommended!',
+    },
+  ];
+
+  for (const rev of providerReviewsSeed) {
+    await prisma.review.upsert({
+      where: {
+        userId_transactionType_transactionId: {
+          userId: rev.userId,
+          transactionType: rev.transactionType,
+          transactionId: rev.transactionId,
+        },
+      },
+      update: {
+        rating: rev.rating,
+        comment: rev.comment,
+        status: 'PUBLISHED',
+      },
+      create: {
+        ...rev,
+        status: 'PUBLISHED',
+      },
+    });
+  }
+
+  console.log('🎉 Seeding finished successfully! All mock products and provider reviews are now in database.');
 }
 
 main()

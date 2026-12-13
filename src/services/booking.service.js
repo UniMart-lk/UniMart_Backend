@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import prisma from '../config/prisma.js';
+import { findBlackedOutAssetIds } from './rentalBlackout.service.js';
 
 // Custom error classes for clean HTTP status mapping in controllers
 export class BookingValidationError extends Error {
@@ -105,11 +106,10 @@ const bookingInclude = {
         },
       },
       equipmentDetail: {
+        // RentalEquipmentDetail has no coordinates; formatBooking returns them as null.
         select: {
           equipmentType: true,
           pickupLocationName: true,
-          latitude: true,
-          longitude: true,
         },
       },
       provider: {
@@ -117,7 +117,7 @@ const bookingInclude = {
           id: true,
           userId: true,
           displayName: true,
-          rating: true,
+          overallRating: true,
           user: {
             select: {
               contactNumber: true,
@@ -183,8 +183,8 @@ function formatBooking(booking) {
       equipmentDetail: equipmentDetail
         ? {
             ...equipmentDetail,
-            latitude: equipmentDetail.latitude ? Number(equipmentDetail.latitude) : null,
-            longitude: equipmentDetail.longitude ? Number(equipmentDetail.longitude) : null,
+            latitude: null,
+            longitude: null,
           }
         : null,
       pickupLocationName:
@@ -196,7 +196,7 @@ function formatBooking(booking) {
             id: provider.id,
             userId: provider.userId,
             displayName: provider.displayName,
-            rating: Number(provider.rating || 0),
+            rating: Number(provider.overallRating || 0),
             contactNumber: provider.user?.contactNumber || null,
             email: provider.user?.email || null,
             fullName: provider.user?.userProfile?.fullName || provider.displayName,
@@ -227,6 +227,43 @@ function formatBooking(booking) {
   };
 }
 
+/**
+ * Assets with status AVAILABLE, ascending id, plus a count of ALL asset records
+ * so a listing whose assets are all unavailable is never treated as a
+ * single-unit listing (one without asset records).
+ */
+const bookableAssetsInclude = {
+  assets: {
+    where: { status: 'AVAILABLE' },
+    orderBy: [{ id: 'asc' }],
+  },
+  _count: { select: { assets: true } },
+};
+
+const listingTracksAssets = (listing) => (listing._count?.assets ?? 0) > 0;
+
+/**
+ * Of a listing's AVAILABLE assets, returns those that can take a booking for
+ * [start, end): no overlapping PENDING/ACCEPTED booking and no overlapping
+ * provider blackout. Sorted by ascending id so assignment is deterministic.
+ * `client` is the Prisma client or the booking transaction client.
+ */
+async function findFreeAssets(client, assets, overlappingBookings, start, end) {
+  const bookedAssetIds = new Set(
+    overlappingBookings.map((b) => b.rentalAssetId).filter(Boolean)
+  );
+  const blackedOutAssetIds = await findBlackedOutAssetIds(
+    client,
+    assets.map((a) => a.id),
+    start,
+    end
+  );
+  const freeAssets = assets
+    .filter((a) => !bookedAssetIds.has(a.id) && !blackedOutAssetIds.has(a.id))
+    .sort((a, b) => a.id - b.id);
+  return { freeAssets, blackedOutCount: blackedOutAssetIds.size };
+}
+
 class BookingService {
   /**
    * Checks whether a listing is available for a given date range
@@ -246,11 +283,7 @@ class BookingService {
 
     const listing = await prisma.rentalListing.findUnique({
       where: { id: rentalListingId },
-      include: {
-        assets: {
-          where: { status: 'AVAILABLE' },
-        },
-      },
+      include: bookableAssetsInclude,
     });
 
     if (!listing || listing.status !== 'ACTIVE') {
@@ -277,18 +310,24 @@ class BookingService {
 
     const totalAssets = listing.assets.length;
 
-    // Case 1: Listing with multiple physical assets
-    if (totalAssets > 0) {
-      const bookedAssetIds = new Set(
-        activeBookings.map((b) => b.rentalAssetId).filter(Boolean)
+    // Case 1: Listing that tracks physical assets. If none of them is AVAILABLE
+    // (maintenance, retired, rented), nothing can be booked; it must not fall
+    // through to the single-unit case below.
+    if (listingTracksAssets(listing)) {
+      const { freeAssets, blackedOutCount } = await findFreeAssets(
+        prisma,
+        listing.assets,
+        activeBookings,
+        start,
+        end
       );
-      const availableAssets = listing.assets.filter((a) => !bookedAssetIds.has(a.id));
 
       return {
-        available: availableAssets.length > 0,
+        available: freeAssets.length > 0,
         totalAssets,
-        availableCount: availableAssets.length,
+        availableCount: freeAssets.length,
         conflictingBookingCount: activeBookings.length,
+        blackedOutCount,
         priceCalculation: calculateRentalPrice({
           rentalPrice: listing.rentalPrice,
           rentalPeriod: listing.rentalPeriod,
@@ -298,7 +337,7 @@ class BookingService {
       };
     }
 
-    // Case 2: Listing without explicit assets (the listing itself is the single unit)
+    // Case 2: Listing without any asset records (the listing itself is the single unit)
     const isAvailable = activeBookings.length === 0;
 
     return {
@@ -306,6 +345,7 @@ class BookingService {
       totalAssets: 1,
       availableCount: isAvailable ? 1 : 0,
       conflictingBookingCount: activeBookings.length,
+      blackedOutCount: 0,
       priceCalculation: calculateRentalPrice({
         rentalPrice: listing.rentalPrice,
         rentalPeriod: listing.rentalPeriod,
@@ -343,9 +383,7 @@ class BookingService {
       const listing = await tx.rentalListing.findUnique({
         where: { id: rentalListingId },
         include: {
-          assets: {
-            where: { status: 'AVAILABLE' },
-          },
+          ...bookableAssetsInclude,
           provider: true,
         },
       });
@@ -379,26 +417,35 @@ class BookingService {
       });
 
       let assignedAssetId = null;
-      const totalAssets = listing.assets.length;
 
-      if (totalAssets > 0) {
-        // Multi-asset listing: find an unreserved asset
-        const bookedAssetIds = new Set(
-          overlappingBookings.map((b) => b.rentalAssetId).filter(Boolean)
+      if (listingTracksAssets(listing)) {
+        // Asset-tracked listing: find an AVAILABLE asset that is neither booked
+        // nor blacked out for the window (same transaction client).
+        const { freeAssets, blackedOutCount } = await findFreeAssets(
+          tx,
+          listing.assets,
+          overlappingBookings,
+          start,
+          end
         );
-        const freeAssets = listing.assets.filter((a) => !bookedAssetIds.has(a.id));
 
         if (freeAssets.length === 0) {
-          throw new ConcurrencyConflictError(
-            'Concurrency Conflict: All units for this rental are already booked for the selected time window.',
-            {
-              requestedWindow: { start, end },
-              overlappingCount: overlappingBookings.length,
-            }
-          );
+          let message =
+            'Concurrency Conflict: All units for this rental are already booked for the selected time window.';
+          if (listing.assets.length === 0) {
+            message = 'No units of this rental are currently available for booking.';
+          } else if (blackedOutCount > 0) {
+            message =
+              'This rental is unavailable for the selected dates. All units are booked or blocked by the provider.';
+          }
+          throw new ConcurrencyConflictError(message, {
+            requestedWindow: { start, end },
+            overlappingCount: overlappingBookings.length,
+            blackedOutCount,
+          });
         }
 
-        // Assign the first free asset
+        // Assign the free asset with the lowest id
         assignedAssetId = freeAssets[0].id;
       } else {
         // Single unit listing

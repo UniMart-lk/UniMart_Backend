@@ -145,6 +145,128 @@ class ProviderController {
   }
 
   /**
+   * Get dashboard statistics and all published reviews for the authenticated provider
+   * GET /api/providers/dashboard
+   */
+  async getMyDashboard(req, res) {
+    try {
+      const userId = req.user?.id;
+      if (!userId || req.user?.role !== 'PROVIDER') {
+        return res.status(403).json({
+          status: 'error',
+          message: 'A provider account is required to view this dashboard.',
+        });
+      }
+
+      const provider = await prisma.providerProfile.findUnique({
+        where: { userId },
+        select: {
+          id: true,
+          reviewsReceived: {
+            where: { status: 'PUBLISHED' },
+            orderBy: { createdAt: 'desc' },
+            select: {
+              id: true,
+              rating: true,
+              comment: true,
+              transactionType: true,
+              transactionId: true,
+              createdAt: true,
+              user: {
+                select: {
+                  email: true,
+                  userProfile: {
+                    select: {
+                      fullName: true,
+                      profilePictureUrl: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!provider) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Provider profile not found for this account.',
+        });
+      }
+
+      const [listingsCount, rentalsCount] = await Promise.all([
+        prisma.marketplaceProduct.count({ where: { providerId: provider.id } }),
+        prisma.rentalListing.count({ where: { providerId: provider.id } }),
+      ]);
+
+      const marketplaceIds = provider.reviewsReceived
+        .filter((review) => review.transactionType === 'MARKETPLACE')
+        .map((review) => review.transactionId);
+      const rentalIds = provider.reviewsReceived
+        .filter((review) => review.transactionType === 'RENTAL')
+        .map((review) => review.transactionId);
+      const [products, rentals] = await Promise.all([
+        marketplaceIds.length
+          ? prisma.marketplaceProduct.findMany({
+              where: { id: { in: marketplaceIds } },
+              select: { id: true, title: true },
+            })
+          : [],
+        rentalIds.length
+          ? prisma.rentalListing.findMany({
+              where: { id: { in: rentalIds } },
+              select: { id: true, title: true },
+            })
+          : [],
+      ]);
+
+      const productTitles = new Map(products.map((product) => [product.id, product.title]));
+      const rentalTitles = new Map(rentals.map((rental) => [rental.id, rental.title]));
+      const reviews = provider.reviewsReceived.map((review) => {
+        const isRental = review.transactionType === 'RENTAL';
+        const itemTitles = isRental ? rentalTitles : productTitles;
+        const name =
+          review.user?.userProfile?.fullName ||
+          review.user?.email?.split('@')[0] ||
+          'Verified Buyer';
+
+        return {
+          id: String(review.id),
+          name,
+          avatar: review.user?.userProfile?.profilePictureUrl || null,
+          rating: review.rating,
+          date: review.createdAt.toISOString(),
+          comment: review.comment || '',
+          verified: true,
+          transactionType: review.transactionType,
+          itemName: itemTitles.get(review.transactionId) || (isRental ? 'Rental' : 'Marketplace item'),
+        };
+      });
+      const averageRating = reviews.length
+        ? reviews.reduce((sum, review) => sum + review.rating, 0) / reviews.length
+        : 0;
+
+      return res.status(200).json({
+        status: 'success',
+        data: {
+          listingsCount,
+          rentalsCount,
+          rating: Number(averageRating.toFixed(1)),
+          totalReviews: reviews.length,
+          reviews,
+        },
+      });
+    } catch (error) {
+      console.error('Failed to retrieve provider dashboard:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to retrieve your provider dashboard.',
+      });
+    }
+  }
+
+  /**
    * Get public provider details by provider ID
    * GET /api/providers/:id
    */
