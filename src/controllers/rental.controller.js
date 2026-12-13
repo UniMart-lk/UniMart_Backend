@@ -21,6 +21,9 @@ import rentalBlackoutService, {
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
+// Reviews shown on the rental details screen
+const DEFAULT_REVIEW_LIMIT = 10;
+const MAX_REVIEW_LIMIT = 20;
 // RentalListing.id and RentalAsset.id are 32-bit Ints; larger values cannot exist and would make Prisma throw a validation error
 const MAX_RENTAL_ID = 2147483647;
 
@@ -356,6 +359,98 @@ class RentalController {
       return res.status(500).json({
         status: 'error',
         message: 'Internal server error while deleting the blackout period',
+      });
+    }
+  }
+
+  /**
+   * Handle the renter-facing availability calendar of an ACTIVE listing (no sign-in)
+   * GET /api/rentals/:id/availability?month=1-12&year=YYYY&timeZone=Area/City
+   */
+  async getPublicAvailability(req, res) {
+    try {
+      const request = validateCalendarRequest(req.params.id, req.query);
+      const calendar = await rentalCalendarService.getPublicAvailability(request);
+
+      return res.status(200).json({
+        status: 'success',
+        data: calendar,
+      });
+    } catch (error) {
+      if (error instanceof RentalValidationError) {
+        return res.status(400).json({ status: 'error', message: error.message });
+      }
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: error.message });
+      }
+
+      console.error('Failed to load rental availability:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading rental availability',
+      });
+    }
+  }
+
+  /**
+   * Handle the published reviews of a listing's provider (no sign-in)
+   * GET /api/rentals/:id/reviews?limit=1-20 (default 10)
+   */
+  async getRentalReviews(req, res) {
+    try {
+      const id = parseRentalIdParam(req.params.id);
+      if (id === null) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Rental ID must be a valid positive integer.',
+        });
+      }
+
+      const rawLimit = req.query.limit;
+      let limit = DEFAULT_REVIEW_LIMIT;
+      if (rawLimit !== undefined) {
+        if (typeof rawLimit !== 'string' || !/^\d+$/.test(rawLimit) || Number(rawLimit) < 1 || Number(rawLimit) > MAX_REVIEW_LIMIT) {
+          return res.status(400).json({
+            status: 'error',
+            message: `limit must be a whole number from 1 to ${MAX_REVIEW_LIMIT}.`,
+          });
+        }
+        limit = Number(rawLimit);
+      }
+
+      const result = await rentalService.getRentalReviews(id, { limit });
+      if (!result) {
+        return res.status(404).json({
+          status: 'error',
+          message: `Rental with ID ${id} was not found.`,
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      console.error('Failed to load rental reviews:', error);
+
+      if (error instanceof Prisma.PrismaClientInitializationError) {
+        return res.status(503).json({
+          status: 'error',
+          message: 'Rental service is temporarily unavailable. Please try again later.',
+        });
+      }
+
+      return res.status(500).json({
+        status: 'error',
+        message: 'Internal server error while loading reviews',
       });
     }
   }

@@ -463,6 +463,8 @@ const rentalDetailSelect = {
       verificationStatus: true,
       overallRating: true,
       totalReviews: true,
+      // "Member since" on the details screen
+      createdAt: true,
     },
   },
   vehicleDetail: {
@@ -865,6 +867,50 @@ class RentalService {
     });
 
     return listing ? toDetailItem(listing) : null;
+  }
+
+  /**
+   * Published reviews of the provider of an ACTIVE listing, newest first (reviews are left for the provider, not
+   * for one listing). Reviewers are shown by name and student / external type only: no email, id or contact.
+   * @param {number} id - rental listing id
+   * @param {{ limit: number }} options
+   * @returns {Promise<{ total: number, reviews: object[] } | null>} null when the listing is not found or not ACTIVE
+   */
+  async getRentalReviews(id, { limit }) {
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id, status: 'ACTIVE' },
+      select: { providerId: true },
+    });
+    if (!listing) return null;
+
+    const where = { providerId: listing.providerId, status: 'PUBLISHED' };
+    const [total, rows] = await Promise.all([
+      prisma.review.count({ where }),
+      prisma.review.findMany({
+        where,
+        select: {
+          id: true,
+          rating: true,
+          comment: true,
+          transactionType: true,
+          createdAt: true,
+          user: { select: { userProfile: { select: { fullName: true, userType: true } } } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: limit,
+      }),
+    ]);
+
+    return {
+      total,
+      reviews: rows.map(({ user, ...review }) => ({
+        ...review,
+        reviewer: {
+          name: user?.userProfile?.fullName?.trim() || 'UniMart user',
+          userType: user?.userProfile?.userType ?? null,
+        },
+      })),
+    };
   }
 
   /**

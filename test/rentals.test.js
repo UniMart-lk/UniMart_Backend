@@ -118,6 +118,7 @@ function detailListing(id, overrides = {}) {
       rejectionReason: 'internal admin note',
       overallRating: new Prisma.Decimal('4.50'),
       totalReviews: 12,
+      createdAt: new Date('2025-01-15T00:00:00.000Z'),
       user: { id: 42, email: 'owner@campus.ac.lk', passwordHash: '$2b$10$secret' },
     },
     equipmentDetail: null,
@@ -718,7 +719,7 @@ describe('GET /api/rentals/:id', () => {
       { id: 121, imageUrl: 'https://cdn.unimart.lk/r/12-old.jpg', isPrimary: false },
     ],
     category: { id: 1, name: 'Vehicles', slug: 'vehicles' },
-    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12 },
+    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12, createdAt: '2025-01-15T00:00:00.000Z' },
     vehicle: {
       vehicleType: 'MOTORCYCLE',
       makeModel: 'Honda Dio',
@@ -826,7 +827,7 @@ describe('GET /api/rentals/:id', () => {
     for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
       assert.ok(!text.includes(secret), `response contains ${secret}`);
     }
-    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
+    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['createdAt', 'displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
     assert.equal(lastQuery.select.provider.select.user, undefined, 'user account not even selected');
   });
 
