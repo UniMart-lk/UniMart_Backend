@@ -8,6 +8,7 @@ const router = Router();
 router.get('/', (req, res) => rentalController.getRentalFeed(req, res));
 // Before /:id, which would otherwise treat "search" as a rental id
 router.get('/search', (req, res) => rentalController.searchRentals(req, res));
+router.get('/my-listings', authenticate, (req, res) => rentalController.getMyListings(req, res));
 router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 
 // Authenticated routes
