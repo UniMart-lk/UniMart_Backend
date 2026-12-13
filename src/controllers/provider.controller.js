@@ -195,7 +195,13 @@ class ProviderController {
       prisma.marketplaceProduct.count({ where: { providerId: provider.id } }),
       prisma.rentalListing.count({ where: { providerId: provider.id } }),
     ]);
-    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount } });
+    const marketplaceIds = provider.reviewsReceived
+      .filter((review) => review.transactionType === 'MARKETPLACE')
+      .map((review) => review.transactionId);
+    const rentalIds = provider.reviewsReceived
+      .filter((review) => review.transactionType === 'RENTAL')
+      .map((review) => review.transactionId);
+    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, marketplaceIds, rentalIds } });
   }
 
   /**
