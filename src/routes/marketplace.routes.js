@@ -10,6 +10,12 @@ router.get('/categories', (req, res) => marketplaceController.getCategories(req,
 // My listings route (authenticated) - must precede /:id
 router.get('/my-listings', authenticate, (req, res) => marketplaceController.getMyListings(req, res));
 
+// Favorite routes must precede /:id
+router.get('/favorites', authenticate, (req, res) => marketplaceController.getMyFavorites(req, res));
+router.get('/favorites/:id', authenticate, (req, res) => marketplaceController.getFavoriteStatus(req, res));
+router.post('/favorites/:id', authenticate, (req, res) => marketplaceController.addFavorite(req, res));
+router.delete('/favorites/:id', authenticate, (req, res) => marketplaceController.removeFavorite(req, res));
+
 // Marketplace product feed (search, filter, sort, cursor pagination)
 router.get('/', (req, res) => marketplaceController.getMarketplaceFeed(req, res));
 

@@ -387,6 +387,69 @@ class MarketplaceService {
   }
 
   /**
+   * Get products favorited by the authenticated user
+   * @param {number} userId
+   * @returns {Array}
+   */
+  async getMyFavorites(userId) {
+    const favorites = await prisma.marketplaceFavorite.findMany({
+      where: { userId },
+      include: {
+        product: { select: marketplaceProductSelect },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return favorites.map(({ product }) => toDetailedProduct(product));
+  }
+
+  /**
+   * Check whether a product is favorited by the authenticated user
+   * @param {number} userId
+   * @param {number} productId
+   * @returns {boolean}
+   */
+  async isFavorite(userId, productId) {
+    const favorite = await prisma.marketplaceFavorite.findUnique({
+      where: { userId_productId: { userId, productId } },
+      select: { productId: true },
+    });
+    return Boolean(favorite);
+  }
+
+  /**
+   * Add a product to a user's favorites. Returns false if the product does not exist.
+   * @param {number} userId
+   * @param {number} productId
+   * @returns {boolean}
+   */
+  async addFavorite(userId, productId) {
+    const product = await prisma.marketplaceProduct.findUnique({
+      where: { id: productId },
+      select: { id: true },
+    });
+    if (!product) return false;
+
+    await prisma.marketplaceFavorite.upsert({
+      where: { userId_productId: { userId, productId } },
+      update: {},
+      create: { userId, productId },
+    });
+    return true;
+  }
+
+  /**
+   * Remove a product from a user's favorites
+   * @param {number} userId
+   * @param {number} productId
+   */
+  async removeFavorite(userId, productId) {
+    await prisma.marketplaceFavorite.deleteMany({
+      where: { userId, productId },
+    });
+  }
+
+  /**
    * Get candidate buyers for a marketplace listing (chat participants first, then active buyers)
    * @param {number} productId
    * @param {number} userId

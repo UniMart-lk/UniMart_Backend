@@ -187,6 +187,111 @@ class MarketplaceController {
   }
 
   /**
+   * Handle fetching authenticated user's favorite products
+   * GET /api/marketplace/favorites
+   */
+  async getMyFavorites(req, res) {
+    try {
+      const favorites = await marketplaceService.getMyFavorites(req.user.id);
+      return res.status(200).json({ status: 'success', data: favorites });
+    } catch (error) {
+      console.error('Failed to retrieve user favorites:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to retrieve your favorite products.',
+      });
+    }
+  }
+
+  /**
+   * Handle checking whether the authenticated user favorited a product
+   * GET /api/marketplace/favorites/:id
+   */
+  async getFavoriteStatus(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const isFavorite = await marketplaceService.isFavorite(req.user.id, productId);
+      return res.status(200).json({ status: 'success', data: { isFavorite } });
+    } catch (error) {
+      console.error('Failed to check favorite status:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to check favorite status.',
+      });
+    }
+  }
+
+  /**
+   * Handle adding a product to the authenticated user's favorites
+   * POST /api/marketplace/favorites/:id
+   */
+  async addFavorite(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const added = await marketplaceService.addFavorite(req.user.id, productId);
+      if (!added) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Product not found.',
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: { isFavorite: true },
+      });
+    } catch (error) {
+      console.error('Failed to add favorite:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to add product to favorites.',
+      });
+    }
+  }
+
+  /**
+   * Handle removing a product from the authenticated user's favorites
+   * DELETE /api/marketplace/favorites/:id
+   */
+  async removeFavorite(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      await marketplaceService.removeFavorite(req.user.id, productId);
+      return res.status(200).json({
+        status: 'success',
+        data: { isFavorite: false },
+      });
+    } catch (error) {
+      console.error('Failed to remove favorite:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to remove product from favorites.',
+      });
+    }
+  }
+
+  /**
    * Handle fetching buyer candidates for a listing
    * GET /api/marketplace/:id/buyers
    */
