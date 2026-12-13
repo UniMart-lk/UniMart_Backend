@@ -488,18 +488,34 @@ const rentalDetailSelect = {
   },
 };
 
+// The listing kind each seeded rental category holds (categories have no item type column).
+// A VEHICLE listing may not sit in the equipment category, nor an EQUIPMENT listing in the vehicles category.
+// OTHER listings and categories not listed here are not restricted (no seeded category is for OTHER listings).
+// The app's listing form uses the same pairs.
+const ITEM_TYPE_BY_CATEGORY_SLUG = { vehicles: 'VEHICLE', equipment: 'EQUIPMENT' };
+
 /**
- * Load a category inside a transaction and check that listings can use it
+ * Load a category inside a transaction and check that a listing of this item type can use it
+ * @param {Object} tx - transaction client
+ * @param {number} categoryId
+ * @param {string} itemType - the listing's item type (VEHICLE, EQUIPMENT or OTHER)
  * @returns {{ id: number }}
- * @throws {RentalValidationError} when it does not exist, is not a RENTAL category or is inactive
+ * @throws {RentalValidationError} when it does not exist, is not a RENTAL category, is inactive,
+ *   or holds the other kind of listing (a VEHICLE listing in the equipment category, or the reverse)
  */
-async function findRentalCategory(tx, categoryId) {
+async function findRentalCategory(tx, categoryId, itemType) {
   const category = await tx.category.findUnique({
     where: { id: categoryId },
-    select: { id: true, type: true, isActive: true },
+    select: { id: true, name: true, slug: true, type: true, isActive: true },
   });
   if (!category || category.type !== 'RENTAL' || !category.isActive) {
     throw new RentalValidationError('categoryId must refer to an active rental category.');
+  }
+  const categoryItemType = ITEM_TYPE_BY_CATEGORY_SLUG[category.slug];
+  if (categoryItemType && itemType !== 'OTHER' && categoryItemType !== itemType) {
+    throw new RentalValidationError(
+      `The "${category.name}" category is for ${categoryItemType} listings, not ${itemType} listings.`
+    );
   }
   return category;
 }
@@ -560,7 +576,7 @@ class RentalService {
   async createRental(providerId, input) {
     // One interactive transaction: if any step throws, nothing written in it is kept
     return prisma.$transaction(async (tx) => {
-      const category = await findRentalCategory(tx, input.categoryId);
+      const category = await findRentalCategory(tx, input.categoryId, input.itemType);
 
       const listing = await tx.rentalListing.create({
         data: {
@@ -616,7 +632,7 @@ class RentalService {
       }
 
       if (changes.listing.categoryId !== undefined) {
-        await findRentalCategory(tx, changes.listing.categoryId);
+        await findRentalCategory(tx, changes.listing.categoryId, listing.itemType);
       }
 
       const updated = await tx.rentalListing.update({
