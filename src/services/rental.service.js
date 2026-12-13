@@ -526,18 +526,28 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
 }
 
 class RentalService {
+  /**
+   * Get rental listings owned by the authenticated user
+   * @param {number} userId
+   * @returns {Array}
+   */
   async getMyListings(userId) {
     const provider = await prisma.providerProfile.findUnique({
       where: { userId },
       select: { id: true },
     });
-    if (!provider) return [];
+
+    if (!provider) {
+      return [];
+    }
+
     const listings = await prisma.rentalListing.findMany({
       where: { providerId: provider.id },
       select: rentalDetailSelect,
       orderBy: { createdAt: 'desc' },
     });
-    return listings;
+
+    return listings.map(toDetailItem);
   }
 
   /**
