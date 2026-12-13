@@ -215,7 +215,9 @@ class ProviderController {
           })
         : [],
     ]);
-    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, products, rentals } });
+    const productTitles = new Map(products.map((product) => [product.id, product.title]));
+    const rentalTitles = new Map(rentals.map((rental) => [rental.id, rental.title]));
+    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount } });
   }
 
   /**
