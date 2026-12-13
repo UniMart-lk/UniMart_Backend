@@ -149,6 +149,13 @@ class ProviderController {
    * GET /api/providers/dashboard
    */
   async getMyDashboard(req, res) {
+    const userId = req.user?.id;
+    if (!userId || req.user?.role !== 'PROVIDER') {
+      return res.status(403).json({
+        status: 'error',
+        message: 'A provider account is required to view this dashboard.',
+      });
+    }
     return res.status(200).json({ status: 'success', data: {} });
   }
 
