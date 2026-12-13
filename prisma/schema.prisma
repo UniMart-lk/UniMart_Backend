@@ -181,6 +181,7 @@ model User {
   resolvedReports      Report[]             @relation("AdminResolved")
   notifications        Notification[]
   purchasedProducts    MarketplaceProduct[] @relation("MarketplaceBuyer")
+  favoriteProducts     MarketplaceFavorite[]
 
   @@index([email])
   @@index([role, status])
@@ -296,6 +297,7 @@ model MarketplaceProduct {
   category Category        @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   buyer    User?           @relation("MarketplaceBuyer", fields: [buyerId], references: [id], onDelete: SetNull)
   images   ProductImage[]
+  favorites MarketplaceFavorite[]
 
   @@index([providerId])
   @@index([categoryId])
@@ -303,6 +305,19 @@ model MarketplaceProduct {
   @@index([status])
   @@index([price])
   @@map("marketplace_products")
+}
+
+model MarketplaceFavorite {
+  userId    Int      @map("user_id")
+  productId Int      @map("product_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  user    User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product MarketplaceProduct @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@id([userId, productId])
+  @@index([productId])
+  @@map("marketplace_favorites")
 }
 
 model ProductImage {

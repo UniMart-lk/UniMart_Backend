@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import prisma from '../config/prisma.js';
 import emailService from './email.service.js';
+import { removeProfileImage, uploadProfileImage } from './supabaseStorage.service.js';
 
 class AuthService {
   /**
@@ -550,6 +551,7 @@ class AuthService {
       error.statusCode = 404;
       throw error;
     }
+    const previousProfilePictureUrl = user.userProfile?.profilePictureUrl;
 
     const normalizedProvType = String(providerType || '').trim().toLowerCase();
     const shouldBeProvider =
@@ -698,7 +700,67 @@ class AuthService {
         });
     }
 
-    return { user: userWithoutPassword };
+    let cleanupWarning = null;
+    if (
+      profilePictureUrl !== undefined &&
+      profilePictureUrl !== previousProfilePictureUrl &&
+      previousProfilePictureUrl
+    ) {
+      try {
+        await removeProfileImage(userId, previousProfilePictureUrl);
+      } catch (error) {
+        cleanupWarning = error.message;
+        console.error('Previous profile photo cleanup failed:', error.message);
+      }
+    }
+
+    return { user: userWithoutPassword, cleanupWarning };
+  }
+
+  async updateProfilePhoto(userId, file) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { userProfile: true },
+    });
+
+    if (!user) {
+      const error = new Error('User account not found.');
+      error.statusCode = 404;
+      throw error;
+    }
+
+    const previousProfilePictureUrl = user.userProfile?.profilePictureUrl || null;
+    const imageUrl = await uploadProfileImage(userId, file);
+    try {
+      await prisma.userProfile.upsert({
+        where: { userId },
+        create: {
+          userId,
+          fullName: user.userProfile?.fullName || user.email.split('@')[0],
+          profilePictureUrl: imageUrl,
+        },
+        update: { profilePictureUrl: imageUrl },
+      });
+    } catch (error) {
+      try {
+        await removeProfileImage(userId, imageUrl);
+      } catch (cleanupError) {
+        console.error('New profile photo cleanup failed after database update error:', cleanupError.message);
+      }
+      throw error;
+    }
+
+    let cleanupWarning = null;
+    if (previousProfilePictureUrl && previousProfilePictureUrl !== imageUrl) {
+      try {
+        await removeProfileImage(userId, previousProfilePictureUrl);
+      } catch (error) {
+        cleanupWarning = error.message;
+        console.error('Previous profile photo cleanup failed:', error.message);
+      }
+    }
+
+    return { imageUrl, cleanupWarning };
   }
 }
 

@@ -1,5 +1,6 @@
 import prisma from '../config/prisma.js';
 import authService from '../services/auth.service.js';
+import marketplaceService from '../services/marketplace.service.js';
 
 class ProviderController {
   /**
@@ -272,8 +273,8 @@ class ProviderController {
    */
   async getProviderById(req, res) {
     try {
-      const providerId = parseInt(req.params.id, 10);
-      if (isNaN(providerId)) {
+      const providerId = Number(req.params.id);
+      if (!Number.isInteger(providerId) || providerId < 1) {
         return res.status(400).json({
           status: 'error',
           message: 'Invalid provider ID.',
@@ -282,16 +283,44 @@ class ProviderController {
 
       const provider = await prisma.providerProfile.findUnique({
         where: { id: providerId },
-        include: {
+        select: {
+          id: true,
+          providerType: true,
+          displayName: true,
+          description: true,
+          verificationStatus: true,
+          overallRating: true,
+          totalReviews: true,
+          createdAt: true,
           user: {
             select: {
-              id: true,
               userProfile: {
                 select: {
                   fullName: true,
                   profilePictureUrl: true,
                   university: true,
-                  faculty: true,
+                },
+              },
+            },
+          },
+          reviewsReceived: {
+            where: { status: 'PUBLISHED' },
+            orderBy: { createdAt: 'desc' },
+            take: 50,
+            select: {
+              id: true,
+              rating: true,
+              comment: true,
+              transactionType: true,
+              createdAt: true,
+              user: {
+                select: {
+                  userProfile: {
+                    select: {
+                      fullName: true,
+                      profilePictureUrl: true,
+                    },
+                  },
                 },
               },
             },
@@ -306,9 +335,28 @@ class ProviderController {
         });
       }
 
+      const products = await marketplaceService.getProviderProducts(providerId);
+      const fullName = provider.user.userProfile?.fullName || provider.displayName;
+      const publicProvider = {
+        ...provider,
+        fullName,
+        avatarUrl: provider.user.userProfile?.profilePictureUrl || null,
+        university: provider.user.userProfile?.university || null,
+        rating: Number(provider.overallRating || 0),
+        reviews: provider.reviewsReceived.map((review) => ({
+          id: review.id,
+          rating: review.rating,
+          comment: review.comment || '',
+          transactionType: review.transactionType,
+          createdAt: review.createdAt,
+          reviewerName: review.user.userProfile?.fullName || 'UniMart buyer',
+          reviewerAvatar: review.user.userProfile?.profilePictureUrl || null,
+        })),
+      };
+
       return res.status(200).json({
         status: 'success',
-        data: { provider },
+        data: { provider: publicProvider, products },
       });
     } catch (error) {
       return res.status(500).json({
