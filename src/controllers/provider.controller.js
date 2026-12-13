@@ -217,7 +217,27 @@ class ProviderController {
     ]);
     const productTitles = new Map(products.map((product) => [product.id, product.title]));
     const rentalTitles = new Map(rentals.map((rental) => [rental.id, rental.title]));
-    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount } });
+    const reviews = provider.reviewsReceived.map((review) => {
+      const isRental = review.transactionType === 'RENTAL';
+      const itemTitles = isRental ? rentalTitles : productTitles;
+      const name =
+        review.user?.userProfile?.fullName ||
+        review.user?.email?.split('@')[0] ||
+        'Verified Buyer';
+
+      return {
+        id: String(review.id),
+        name,
+        avatar: review.user?.userProfile?.profilePictureUrl || null,
+        rating: review.rating,
+        date: review.createdAt.toISOString(),
+        comment: review.comment || '',
+        verified: true,
+        transactionType: review.transactionType,
+        itemName: itemTitles.get(review.transactionId) || (isRental ? 'Rental' : 'Marketplace item'),
+      };
+    });
+    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, reviews } });
   }
 
   /**
