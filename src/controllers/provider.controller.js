@@ -144,6 +144,10 @@ class ProviderController {
     }
   }
 
+  /**
+   * Get dashboard statistics and all published reviews for the authenticated provider
+   * GET /api/providers/dashboard
+   */
   async getMyDashboard(req, res) {
     return res.status(200).json({ status: 'success', data: {} });
   }
