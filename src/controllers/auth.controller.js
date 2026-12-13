@@ -180,6 +180,36 @@ class AuthController {
   }
 
   /**
+   * Upload and replace the authenticated user's profile photo
+   * POST /api/auth/profile/photo
+   */
+  async updateProfilePhoto(req, res) {
+    if (!req.file) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Select a profile photo to upload.',
+      });
+    }
+
+    try {
+      const result = await authService.updateProfilePhoto(req.user.id, req.file);
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      const statusCode = error.statusCode || 500;
+      if (statusCode >= 500) {
+        console.error('Failed to replace profile photo:', error.message);
+      }
+      return res.status(statusCode).json({
+        status: 'error',
+        message: error.message || 'Failed to replace profile photo.',
+      });
+    }
+  }
+
+  /**
    * Request a 6-digit password reset verification code
    * POST /api/auth/forgot-password
    */

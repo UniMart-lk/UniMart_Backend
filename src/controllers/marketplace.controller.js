@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import marketplaceService from '../services/marketplace.service.js';
+import { uploadMarketplaceImage } from '../services/supabaseStorage.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -128,6 +129,43 @@ class MarketplaceController {
   }
 
   /**
+   * Record a view from a marketplace product-card click
+   * POST /api/marketplace/:id/view
+   */
+  async recordProductView(req, res) {
+    try {
+      const id = Number(req.params.id);
+
+      if (!Number.isInteger(id) || id < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const result = await marketplaceService.recordProductView(id, req.user?.id || null);
+
+      if (!result) {
+        return res.status(404).json({
+          status: 'error',
+          message: `Product with ID ${id} was not found.`,
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      console.error('Failed to record marketplace product view:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to record product view.',
+      });
+    }
+  }
+
+  /**
    * Handle product listing creation
    * POST /api/marketplace
    */
@@ -153,6 +191,33 @@ class MarketplaceController {
       return res.status(400).json({
         status: 'error',
         message: error.message || 'Failed to create product listing.',
+      });
+    }
+  }
+
+  /**
+   * Upload a product image to Supabase Storage
+   * POST /api/marketplace/images
+   */
+  async uploadProductImage(req, res) {
+    if (!req.file) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Select an image to upload.',
+      });
+    }
+
+    try {
+      const imageUrl = await uploadMarketplaceImage(req.user.id, req.file);
+      return res.status(201).json({
+        status: 'success',
+        data: { imageUrl },
+      });
+    } catch (error) {
+      console.error('Failed to upload marketplace image:', error.message);
+      return res.status(error.statusCode || 502).json({
+        status: 'error',
+        message: error.message || 'Failed to upload image.',
       });
     }
   }

@@ -27,6 +27,7 @@ const products = new Map([
     images: [{ id: 1, imageUrl: 'https://example.test/calculator.jpg', isPrimary: true }],
     provider: {
       id: 8,
+      userId: 18,
       displayName: 'Seller',
       providerType: 'STUDENT_PROVIDER',
       overallRating: 0,
@@ -44,6 +45,7 @@ let server;
 let baseUrl;
 let originalUserFindUnique;
 let originalProductFindUnique;
+let originalProductUpdate;
 let originalFavoriteFindMany;
 let originalFavoriteFindUnique;
 let originalFavoriteUpsert;
@@ -67,6 +69,7 @@ async function request(method, path, userId = 11) {
 before(async () => {
   originalUserFindUnique = prisma.user.findUnique;
   originalProductFindUnique = prisma.marketplaceProduct.findUnique;
+  originalProductUpdate = prisma.marketplaceProduct.update;
   originalFavoriteFindMany = prisma.marketplaceFavorite.findMany;
   originalFavoriteFindUnique = prisma.marketplaceFavorite.findUnique;
   originalFavoriteUpsert = prisma.marketplaceFavorite.upsert;
@@ -83,6 +86,12 @@ before(async () => {
     providerProfile: null,
   });
   prisma.marketplaceProduct.findUnique = async ({ where }) => products.get(where.id) || null;
+  prisma.marketplaceProduct.update = async ({ where, data }) => {
+    const product = products.get(where.id);
+    if (!product) throw new Error('Product not found');
+    product.viewsCount += data.viewsCount.increment;
+    return { viewsCount: product.viewsCount };
+  };
   prisma.marketplaceFavorite.findMany = async ({ where }) =>
     favorites
       .filter((favorite) => favorite.userId === where.userId)
@@ -122,6 +131,7 @@ before(async () => {
 after(async () => {
   prisma.user.findUnique = originalUserFindUnique;
   prisma.marketplaceProduct.findUnique = originalProductFindUnique;
+  prisma.marketplaceProduct.update = originalProductUpdate;
   prisma.marketplaceFavorite.findMany = originalFavoriteFindMany;
   prisma.marketplaceFavorite.findUnique = originalFavoriteFindUnique;
   prisma.marketplaceFavorite.upsert = originalFavoriteUpsert;
@@ -133,6 +143,7 @@ after(async () => {
 
 beforeEach(() => {
   favorites = [];
+  products.get(41).viewsCount = 0;
 });
 
 test('favorites are authenticated, persisted per user, and removable', async () => {
@@ -163,4 +174,26 @@ test('favorites are authenticated, persisted per user, and removable', async () 
   assert.equal(removed.body.data.isFavorite, false);
   const finalStatus = await request('GET', '/favorites/41', 11);
   assert.equal(finalStatus.body.data.isFavorite, false);
+});
+
+test('only explicit marketplace card clicks increment views and owners are excluded', async () => {
+  const details = await request('GET', '/41');
+  assert.equal(details.status, 200);
+  assert.equal(products.get(41).viewsCount, 0);
+
+  const ownerView = await request('POST', '/41/view', 18);
+  assert.equal(ownerView.body.data.counted, false);
+  assert.equal(products.get(41).viewsCount, 0);
+
+  const buyerView = await request('POST', '/41/view', 11);
+  assert.equal(buyerView.body.data.counted, true);
+  assert.equal(buyerView.body.data.viewsCount, 1);
+  assert.equal(products.get(41).viewsCount, 1);
+
+  const guestViewResponse = await fetch(`${baseUrl}/api/marketplace/41/view`, {
+    method: 'POST',
+  });
+  const guestView = await guestViewResponse.json();
+  assert.equal(guestView.data.counted, true);
+  assert.equal(guestView.data.viewsCount, 2);
 });

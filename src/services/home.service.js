@@ -231,14 +231,20 @@ class HomeService {
     const unreadMessages = await prisma.message.count({
       where: { receiverId: userId, isRead: false },
     });
+    const isProvider =
+      user.role === 'PROVIDER' || user.role === 'ADMIN' || Boolean(user.providerProfile);
+    const fullName = isProvider
+      ? user.providerProfile?.displayName?.trim() || user.userProfile?.fullName
+      : user.userProfile?.fullName || user.providerProfile?.displayName;
+
     return {
       id: user.id,
       email: user.email,
       role: user.role,
-      fullName: user.userProfile?.fullName || user.providerProfile?.displayName || 'Kasun',
+      fullName: fullName || 'Kasun',
       userType: user.userProfile?.userType || 'STUDENT',
       avatarUrl: user.userProfile?.profilePictureUrl || null,
-      isProvider: user.role === 'PROVIDER' || user.role === 'ADMIN' || !!user.providerProfile,
+      isProvider,
       unreadNotifications,
       unreadMessages,
     };

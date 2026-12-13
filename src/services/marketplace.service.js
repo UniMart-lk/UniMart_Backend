@@ -39,6 +39,7 @@ const marketplaceProductSelect = {
   viewsCount: true,
   inquiriesCount: true,
   createdAt: true,
+  updatedAt: true,
   category: {
     select: {
       id: true,
@@ -220,7 +221,6 @@ class MarketplaceService {
 
   /**
    * Get single marketplace product by ID
-   * Increments views count asynchronously
    * @param {number} id
    * @returns {Object|null}
    */
@@ -232,15 +232,40 @@ class MarketplaceService {
 
     if (!product) return null;
 
-    // Increment views count non-blocking
-    prisma.marketplaceProduct
-      .update({
-        where: { id },
-        data: { viewsCount: { increment: 1 } },
-      })
-      .catch((err) => console.error('Error incrementing view count:', err.message));
-
     return toDetailedProduct(product);
+  }
+
+  /**
+   * Record a marketplace card click, excluding the listing owner's own views.
+   * @param {number} id
+   * @param {number|null} viewerId
+   * @returns {Object|null}
+   */
+  async recordProductView(id, viewerId = null) {
+    const product = await prisma.marketplaceProduct.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        viewsCount: true,
+        provider: {
+          select: { userId: true },
+        },
+      },
+    });
+
+    if (!product) return null;
+
+    if (viewerId && product.provider.userId === viewerId) {
+      return { counted: false, viewsCount: product.viewsCount };
+    }
+
+    const updatedProduct = await prisma.marketplaceProduct.update({
+      where: { id },
+      data: { viewsCount: { increment: 1 } },
+      select: { viewsCount: true },
+    });
+
+    return { counted: true, viewsCount: updatedProduct.viewsCount };
   }
 
   /**
@@ -381,6 +406,20 @@ class MarketplaceService {
       },
       select: marketplaceProductSelect,
       orderBy: { createdAt: 'desc' },
+    });
+
+    return products.map(toDetailedProduct);
+  }
+
+  async getProviderProducts(providerId) {
+    const products = await prisma.marketplaceProduct.findMany({
+      where: {
+        providerId,
+        status: 'AVAILABLE',
+      },
+      select: marketplaceProductSelect,
+      orderBy: { createdAt: 'desc' },
+      take: 20,
     });
 
     return products.map(toDetailedProduct);
@@ -663,6 +702,16 @@ function formatRelativeTime(dateInput) {
   return diffYears === 1 ? '1 year ago' : `${diffYears} years ago`;
 }
 
+export function formatProductUpdateTime(updatedAt, createdAt) {
+  const timestamp = new Date(updatedAt || createdAt).getTime();
+  if (!Number.isFinite(timestamp)) return 'Recently';
+
+  const elapsedMs = Math.max(0, Date.now() - timestamp);
+  const elapsedDays = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
+  if (elapsedDays === 0) return 'Today';
+  return `${elapsedDays} day${elapsedDays === 1 ? '' : 's'} ago`;
+}
+
 /**
  * Map Review rows from `reviews` table (for the provider) into frontend review items
  */
@@ -762,6 +811,8 @@ function toDetailedProduct(product) {
         : 'Jan 2025',
     },
     createdAt: product.createdAt,
+    updatedAt: product.updatedAt,
+    updatedAtText: formatProductUpdateTime(product.updatedAt, product.createdAt),
   };
 }
 

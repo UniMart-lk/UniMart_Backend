@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import marketplaceController from '../controllers/marketplace.controller.js';
-import { authenticate } from '../middlewares/auth.middleware.js';
+import { authenticate, optionalAuthenticate } from '../middlewares/auth.middleware.js';
+import { parseMarketplaceImage } from '../middlewares/marketplaceUpload.middleware.js';
 
 const router = Router();
 
@@ -16,8 +17,18 @@ router.get('/favorites/:id', authenticate, (req, res) => marketplaceController.g
 router.post('/favorites/:id', authenticate, (req, res) => marketplaceController.addFavorite(req, res));
 router.delete('/favorites/:id', authenticate, (req, res) => marketplaceController.removeFavorite(req, res));
 
+// Product images are uploaded only through authenticated requests.
+router.post('/images', authenticate, parseMarketplaceImage, (req, res) =>
+  marketplaceController.uploadProductImage(req, res)
+);
+
 // Marketplace product feed (search, filter, sort, cursor pagination)
 router.get('/', (req, res) => marketplaceController.getMarketplaceFeed(req, res));
+
+// Product views are recorded only by the explicit marketplace card-click request.
+router.post('/:id/view', optionalAuthenticate, (req, res) =>
+  marketplaceController.recordProductView(req, res)
+);
 
 // Single product details
 router.get('/:id', (req, res) => marketplaceController.getProductById(req, res));
