@@ -36,6 +36,10 @@ function parseRentalIdParam(value) {
 }
 
 class RentalController {
+  async getMyListings(req, res) {
+    return res.status(200).json({ status: 'success', data: [] });
+  }
+
   /**
    * Handle rental feed request
    * GET /api/rentals?limit=20&cursor=123
