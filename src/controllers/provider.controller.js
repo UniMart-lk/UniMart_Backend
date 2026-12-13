@@ -201,7 +201,21 @@ class ProviderController {
     const rentalIds = provider.reviewsReceived
       .filter((review) => review.transactionType === 'RENTAL')
       .map((review) => review.transactionId);
-    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, marketplaceIds, rentalIds } });
+    const [products, rentals] = await Promise.all([
+      marketplaceIds.length
+        ? prisma.marketplaceProduct.findMany({
+            where: { id: { in: marketplaceIds } },
+            select: { id: true, title: true },
+          })
+        : [],
+      rentalIds.length
+        ? prisma.rentalListing.findMany({
+            where: { id: { in: rentalIds } },
+            select: { id: true, title: true },
+          })
+        : [],
+    ]);
+    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount, products, rentals } });
   }
 
   /**
