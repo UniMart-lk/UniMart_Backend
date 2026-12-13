@@ -10,6 +10,8 @@ import providerRoutes from './routes/provider.routes.js';
 import adminRoutes from './routes/admin.routes.js';
 import categoryRoutes from './routes/category.routes.js';
 import homeRoutes from './routes/home.routes.js';
+import reviewRoutes from './routes/review.routes.js';
+import bookingRoutes from './routes/booking.routes.js';
 
 const app = express();
 
@@ -27,6 +29,8 @@ app.use('/api/categories', categoryRoutes);
 app.use('/api/rentals', rentalRoutes);
 app.use('/api/marketplace', marketplaceRoutes);
 app.use('/api/home', homeRoutes);
+app.use('/api/reviews', reviewRoutes);
+app.use('/api/bookings', bookingRoutes);
 
 // Healthcheck route
 app.get('/api/health', (req, res) => {

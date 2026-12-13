@@ -20,6 +20,7 @@ router.get('/:id', (req, res) => marketplaceController.getProductById(req, res))
 router.post('/', authenticate, (req, res) => marketplaceController.createProduct(req, res));
 
 // Update product status (e.g. mark as sold) (authenticated)
+router.get('/:id/buyers', authenticate, (req, res) => marketplaceController.getBuyerCandidates(req, res));
 router.patch('/:id/status', authenticate, (req, res) => marketplaceController.updateProductStatus(req, res));
 
 // Delete a product listing (authenticated)
