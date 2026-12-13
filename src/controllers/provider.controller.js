@@ -191,7 +191,11 @@ class ProviderController {
         message: 'Provider profile not found for this account.',
       });
     }
-    return res.status(200).json({ status: 'success', data: { provider } });
+    const [listingsCount, rentalsCount] = await Promise.all([
+      prisma.marketplaceProduct.count({ where: { providerId: provider.id } }),
+      prisma.rentalListing.count({ where: { providerId: provider.id } }),
+    ]);
+    return res.status(200).json({ status: 'success', data: { listingsCount, rentalsCount } });
   }
 
   /**
