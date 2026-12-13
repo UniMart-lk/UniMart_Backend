@@ -170,6 +170,17 @@ class ProviderController {
             transactionType: true,
             transactionId: true,
             createdAt: true,
+            user: {
+              select: {
+                email: true,
+                userProfile: {
+                  select: {
+                    fullName: true,
+                    profilePictureUrl: true,
+                  },
+                },
+              },
+            },
           },
         },
       },
