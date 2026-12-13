@@ -144,6 +144,10 @@ class ProviderController {
     }
   }
 
+  async getMyDashboard(req, res) {
+    return res.status(200).json({ status: 'success', data: {} });
+  }
+
   /**
    * Get public provider details by provider ID
    * GET /api/providers/:id
