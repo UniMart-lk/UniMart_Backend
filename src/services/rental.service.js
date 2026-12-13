@@ -527,6 +527,11 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
 
 class RentalService {
   async getMyListings(userId) {
+    const provider = await prisma.providerProfile.findUnique({
+      where: { userId },
+      select: { id: true },
+    });
+    if (!provider) return [];
     return [];
   }
 
