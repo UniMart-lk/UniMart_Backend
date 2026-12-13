@@ -44,7 +44,8 @@ class RentalController {
         message: 'A provider account is required to view your rental listings.',
       });
     }
-    return res.status(200).json({ status: 'success', data: [] });
+    const listings = await rentalService.getMyListings(userId);
+    return res.status(200).json({ status: 'success', data: listings });
   }
 
   /**
