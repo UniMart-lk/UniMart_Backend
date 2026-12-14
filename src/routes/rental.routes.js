@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import rentalController from '../controllers/rental.controller.js';
+import rentalChatController from '../controllers/rentalChat.controller.js';
 import { authenticate } from '../middlewares/auth.middleware.js';
 
 const router = Router();
@@ -9,6 +10,12 @@ router.get('/', (req, res) => rentalController.getRentalFeed(req, res));
 // Before /:id, which would otherwise treat "search" as a rental id
 router.get('/search', (req, res) => rentalController.searchRentals(req, res));
 router.get('/my-listings', authenticate, (req, res) => rentalController.getMyListings(req, res));
+// Rental chat between a booking's renter and the listing's provider
+router.post('/requests/:bookingId/conversation', authenticate, (req, res) =>
+  rentalChatController.openBookingConversation(req, res)
+);
+router.get('/conversations/:id/messages', authenticate, (req, res) => rentalChatController.getMessages(req, res));
+router.post('/conversations/:id/messages', authenticate, (req, res) => rentalChatController.sendMessage(req, res));
 router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 // Renter-facing extras of the details screen: free units per day, and the provider's published reviews
 router.get('/:id/availability', (req, res) => rentalController.getPublicAvailability(req, res));
