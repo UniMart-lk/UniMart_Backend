@@ -2,6 +2,7 @@ import { Router } from 'express';
 import rentalController from '../controllers/rental.controller.js';
 import rentalChatController from '../controllers/rentalChat.controller.js';
 import { authenticate } from '../middlewares/auth.middleware.js';
+import { parseMarketplaceImage } from '../middlewares/marketplaceUpload.middleware.js';
 
 const router = Router();
 
@@ -19,6 +20,8 @@ router.post('/conversations/:id/messages', authenticate, (req, res) => rentalCha
 router.post('/conversations/:id/report', authenticate, (req, res) => rentalChatController.reportParticipant(req, res));
 router.put('/conversations/:id/block', authenticate, (req, res) => rentalChatController.setBlocked(req, res));
 router.put('/conversations/:id/mute', authenticate, (req, res) => rentalChatController.setMuted(req, res));
+router.get('/form-options', authenticate, (req, res) => rentalController.getFormOptions(req, res));
+router.post('/images', authenticate, parseMarketplaceImage, (req, res) => rentalController.uploadRentalImage(req, res));
 router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 // Renter-facing extras of the details screen: free units per day, and the provider's published reviews
 router.get('/:id/availability', (req, res) => rentalController.getPublicAvailability(req, res));

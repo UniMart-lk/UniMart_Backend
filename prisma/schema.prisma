@@ -363,6 +363,7 @@ model RentalListing {
   vehicleDetail   RentalVehicleDetail?
   equipmentDetail RentalEquipmentDetail?
   bookings        RentalBooking[]
+  terms           RentalListingTerms?
 
   @@index([providerId])
   @@index([categoryId])
@@ -647,4 +648,16 @@ model RentalChatMute {
   @@id([userId, conversationId])
   @@index([conversationId])
   @@map("rental_chat_mutes")
+}
+
+// Add Rental form terms kept outside rental_listings (Rentals module): the security deposit in LKR.
+model RentalListingTerms {
+  rentalListingId Int      @id @map("rental_listing_id")
+  securityDeposit Decimal  @map("security_deposit") @db.Decimal(10, 2)
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  rentalListing RentalListing @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
+
+  @@map("rental_listing_terms")
 }
