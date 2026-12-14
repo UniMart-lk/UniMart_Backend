@@ -405,11 +405,16 @@ class MarketplaceController {
       }
 
       const updated = await marketplaceService.updateProductStatus(id, userId, status, buyerId);
+      const { reviewNotification, ...product } = updated;
+      const io = req.app.get('io');
+      if (reviewNotification && io) {
+        io.to(`user:${reviewNotification.recipientId}`).emit('notification:new', reviewNotification);
+      }
 
       return res.status(200).json({
         status: 'success',
         message: 'Product status updated successfully.',
-        data: updated,
+        data: product,
       });
     } catch (error) {
       console.error('Failed to update product status:', error);

@@ -196,8 +196,11 @@ class ProviderController {
         });
       }
 
-      const [listingsCount, rentalsCount] = await Promise.all([
+      const [listingsCount, soldItemsCount, rentalsCount] = await Promise.all([
         prisma.marketplaceProduct.count({ where: { providerId: provider.id } }),
+        prisma.marketplaceProduct.count({
+          where: { providerId: provider.id, status: 'SOLD' },
+        }),
         prisma.rentalListing.count({ where: { providerId: provider.id } }),
       ]);
 
@@ -252,6 +255,7 @@ class ProviderController {
         status: 'success',
         data: {
           listingsCount,
+          soldItemsCount,
           rentalsCount,
           rating: Number(averageRating.toFixed(1)),
           totalReviews: reviews.length,

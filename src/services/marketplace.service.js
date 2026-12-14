@@ -489,7 +489,7 @@ class MarketplaceService {
   }
 
   /**
-   * Get candidate buyers for a marketplace listing (chat participants first, then active buyers)
+   * Get candidate buyers who have chatted about a marketplace listing
    * @param {number} productId
    * @param {number} userId
    */
@@ -537,31 +537,6 @@ class MarketplaceService {
       }
     }
 
-    const otherUsers = await prisma.user.findMany({
-      where: {
-        id: { notIn: Array.from(seenIds) },
-        status: 'ACTIVE',
-        role: { in: ['USER', 'PROVIDER'] },
-      },
-      select: {
-        id: true,
-        email: true,
-        userProfile: { select: { fullName: true, profilePictureUrl: true } },
-      },
-      take: 20,
-      orderBy: { id: 'desc' },
-    });
-
-    for (const u of otherUsers) {
-      candidates.push({
-        id: u.id,
-        name: u.userProfile?.fullName || u.email?.split('@')[0] || 'Buyer',
-        email: u.email,
-        avatar: u.userProfile?.profilePictureUrl || null,
-        fromChat: false,
-      });
-    }
-
     return candidates;
   }
 
@@ -602,6 +577,20 @@ class MarketplaceService {
       if (!buyerExists) {
         throw new Error('Selected buyer does not exist.');
       }
+      const buyerConversation = await prisma.conversation.findFirst({
+        where: {
+          itemType: 'MARKETPLACE',
+          itemId: id,
+          OR: [
+            { participantOneId: userId, participantTwoId: numericBuyerId },
+            { participantOneId: numericBuyerId, participantTwoId: userId },
+          ],
+        },
+        select: { id: true },
+      });
+      if (!buyerConversation) {
+        throw new Error('Selected buyer must have chatted about this listing.');
+      }
       resolvedBuyerId = numericBuyerId;
     }
 
@@ -615,9 +604,10 @@ class MarketplaceService {
       select: marketplaceProductSelect,
     });
 
+    let reviewNotification = null;
     if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
-      await prisma.notification
-        .create({
+      try {
+        reviewNotification = await prisma.notification.create({
           data: {
             recipientId: resolvedBuyerId,
             type: 'SYSTEM',
@@ -626,11 +616,16 @@ class MarketplaceService {
             referenceType: 'MARKETPLACE',
             referenceId: product.id,
           },
-        })
-        .catch((err) => console.warn('Notification create warning:', err.message));
+        });
+      } catch (error) {
+        console.warn('Notification create warning:', error.message);
+      }
     }
 
-    return toDetailedProduct(updated);
+    return {
+      ...toDetailedProduct(updated),
+      reviewNotification,
+    };
   }
 
   /**
