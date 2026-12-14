@@ -36,6 +36,11 @@ router.get('/:id', (req, res) => marketplaceController.getProductById(req, res))
 // Create a new product listing (authenticated)
 router.post('/', authenticate, (req, res) => marketplaceController.createProduct(req, res));
 
+// Update a suspended product and republish it (authenticated)
+router.patch('/:id', authenticate, (req, res) =>
+  marketplaceController.updateSuspendedProduct(req, res)
+);
+
 // Update product status (e.g. mark as sold) (authenticated)
 router.get('/:id/buyers', authenticate, (req, res) => marketplaceController.getBuyerCandidates(req, res));
 router.patch('/:id/status', authenticate, (req, res) => marketplaceController.updateProductStatus(req, res));

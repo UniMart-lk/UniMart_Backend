@@ -22,6 +22,12 @@ const reverseConditionMap = {
   used: 'USED',
 };
 
+function marketplaceServiceError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
 // Selection of fields for product feed and listings
 const marketplaceProductSelect = {
   id: true,
@@ -387,6 +393,166 @@ class MarketplaceService {
   }
 
   /**
+   * Update a provider-owned suspended listing and republish it.
+   * @param {number} id
+   * @param {number} userId
+   * @param {Object} data
+   * @returns {Object}
+   */
+  async updateSuspendedProduct(id, userId, data = {}) {
+    const title = typeof data.title === 'string' ? data.title.trim() : '';
+    const description = typeof data.description === 'string' ? data.description.trim() : '';
+    const location = typeof data.location === 'string' ? data.location.trim() : '';
+    const category = typeof data.category === 'string' ? data.category.trim() : '';
+    const condition = typeof data.condition === 'string' ? data.condition.trim() : '';
+    const price = Number(data.price);
+    const photos = Array.isArray(data.photos)
+      ? data.photos.map((photo) => (typeof photo === 'string' ? photo.trim() : ''))
+      : [];
+
+    if (
+      !title ||
+      title.length > 200 ||
+      !location ||
+      location.length > 200 ||
+      !category ||
+      category.length > 100
+    ) {
+      throw marketplaceServiceError(
+        'Title, category, and location are required. Title and location must be 200 characters or fewer, and category must be 100 characters or fewer.',
+        400
+      );
+    }
+    if (!Number.isFinite(price) || price <= 0 || price > 99999999.99) {
+      throw marketplaceServiceError('Enter a valid product price.', 400);
+    }
+    if (
+      !condition ||
+      (!reverseConditionMap[condition] &&
+        !reverseConditionMap[condition.toLowerCase()])
+    ) {
+      throw marketplaceServiceError('Select a valid product condition.', 400);
+    }
+    if (
+      photos.length < 1 ||
+      photos.length > 5 ||
+      photos.some((photo) => !photo || photo.length > 500)
+    ) {
+      throw marketplaceServiceError('Add between 1 and 5 valid product photos.', 400);
+    }
+
+    const mappedCondition =
+      reverseConditionMap[condition] ||
+      reverseConditionMap[condition.toLowerCase()];
+    const categorySlug = category.toLowerCase().replace(/\s+/g, '-');
+    const detailedAddress =
+      typeof data.detailedAddress === 'string' ? data.detailedAddress.trim() : '';
+    const locationDetails =
+      data.locationDetails &&
+      typeof data.locationDetails === 'object' &&
+      !Array.isArray(data.locationDetails)
+        ? data.locationDetails
+        : {
+            address: detailedAddress
+              ? `${detailedAddress}, ${location}`
+              : `${location}, Campus Area`,
+            mapImage: 'https://images.unsplash.com/photo-1524661135-423995f22d0b?w=800&q=80',
+          };
+
+    return prisma.$transaction(async (tx) => {
+      const listing = await tx.marketplaceProduct.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          providerId: true,
+          status: true,
+          provider: { select: { userId: true } },
+        },
+      });
+
+      if (!listing) {
+        throw marketplaceServiceError('Marketplace listing not found.', 404);
+      }
+      if (listing.provider.userId !== userId) {
+        throw marketplaceServiceError(
+          'You do not have permission to edit this product.',
+          403
+        );
+      }
+      if (listing.status !== 'DEACTIVATED') {
+        throw marketplaceServiceError(
+          'Only suspended listings can be edited and republished here.',
+          409
+        );
+      }
+
+      let categoryRecord = await tx.category.findFirst({
+        where: {
+          type: 'MARKETPLACE',
+          OR: [
+            { name: { equals: category } },
+            { slug: { equals: categorySlug } },
+          ],
+        },
+      });
+
+      if (!categoryRecord) {
+        categoryRecord = await tx.category.create({
+          data: {
+            name: category,
+            slug: categorySlug,
+            type: 'MARKETPLACE',
+            description: `${category} items`,
+          },
+        });
+      }
+
+      const updateResult = await tx.marketplaceProduct.updateMany({
+        where: {
+          id,
+          providerId: listing.providerId,
+          status: 'DEACTIVATED',
+        },
+        data: {
+          categoryId: categoryRecord.id,
+          title,
+          description,
+          price,
+          condition: mappedCondition,
+          location,
+          status: 'AVAILABLE',
+          details: Array.isArray(data.details) ? data.details : [],
+          locationDetails,
+          allowNegotiation: data.allowNegotiation !== false,
+        },
+      });
+
+      if (updateResult.count !== 1) {
+        throw marketplaceServiceError(
+          'This listing is no longer suspended and cannot be republished.',
+          409
+        );
+      }
+
+      await tx.productImage.deleteMany({ where: { productId: id } });
+      await tx.productImage.createMany({
+        data: photos.map((imageUrl, index) => ({
+          productId: id,
+          imageUrl,
+          isPrimary: index === 0,
+        })),
+      });
+
+      const updatedListing = await tx.marketplaceProduct.findUnique({
+        where: { id },
+        select: marketplaceProductSelect,
+      });
+
+      return toDetailedProduct(updatedListing);
+    });
+  }
+
+  /**
    * Get products posted by the currently authenticated user
    * @param {number} userId
    * @returns {Array}
@@ -559,6 +725,11 @@ class MarketplaceService {
 
     if (product.provider.userId !== userId) {
       throw new Error('You do not have permission to update this product.');
+    }
+    if (product.status === 'DEACTIVATED') {
+      throw new Error(
+        'This listing was suspended by an administrator and cannot be changed by the provider.'
+      );
     }
 
     const normalizedStatus =

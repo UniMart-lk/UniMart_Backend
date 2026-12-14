@@ -7,6 +7,20 @@ const router = Router();
 // In development or demo, allow authenticated access or require ADMIN role
 const requireAdmin = [authenticate, authorize('ADMIN')];
 
+// Marketplace listing inspection
+router.get('/marketplace-listings', requireAdmin, (req, res) =>
+  adminController.getMarketplaceListings(req, res)
+);
+router.patch('/marketplace-listings/:id/status', requireAdmin, (req, res) =>
+  adminController.updateMarketplaceListingStatus(req, res)
+);
+router.get('/marketplace-listings/:id', requireAdmin, (req, res) =>
+  adminController.getMarketplaceListingById(req, res)
+);
+router.delete('/marketplace-listings', requireAdmin, (req, res) =>
+  adminController.bulkDeleteMarketplaceListings(req, res)
+);
+
 // Provider management & verification
 router.get('/providers', requireAdmin, (req, res) => adminController.getProviders(req, res));
 router.get('/providers/pending', requireAdmin, (req, res) => adminController.getPendingProviders(req, res));
