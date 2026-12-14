@@ -543,6 +543,9 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
   return listing;
 }
 
+// Bookings that count as a completed or confirmed rental of a listing
+const COUNTED_RENTAL_STATUSES = ['ACCEPTED', 'COMPLETED'];
+
 class RentalService {
   /**
    * Get rental listings owned by the authenticated user
@@ -561,11 +564,36 @@ class RentalService {
 
     const listings = await prisma.rentalListing.findMany({
       where: { providerId: provider.id },
-      select: rentalDetailSelect,
+      select: {
+        ...rentalDetailSelect,
+        // "9 rentals" on the provider's My Rentals screen: accepted and completed bookings
+        _count: { select: { bookings: { where: { status: { in: COUNTED_RENTAL_STATUSES } } } } },
+      },
       orderBy: { createdAt: 'desc' },
     });
 
-    return listings.map(toDetailItem);
+    // Listings rented out right now (an accepted booking covering this moment): "Booked"
+    const now = new Date();
+    const ongoing =
+      listings.length === 0
+        ? []
+        : await prisma.rentalBooking.groupBy({
+            by: ['rentalListingId'],
+            where: {
+              rentalListingId: { in: listings.map((listing) => listing.id) },
+              status: 'ACCEPTED',
+              startDate: { lte: now },
+              endDate: { gt: now },
+            },
+            _count: { _all: true },
+          });
+    const bookedNow = new Set(ongoing.map((row) => row.rentalListingId));
+
+    return listings.map(({ _count, ...listing }) => ({
+      ...toDetailItem(listing),
+      rentalCount: _count?.bookings ?? 0,
+      bookedNow: bookedNow.has(listing.id),
+    }));
   }
 
   /**
