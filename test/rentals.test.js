@@ -746,7 +746,7 @@ describe('GET /api/rentals/:id', () => {
     assert.match(response.headers.get('content-type'), /application\/json/);
     assert.deepEqual(Object.keys(body).sort(), ['data', 'status']);
     assert.equal(body.status, 'success');
-    assert.deepEqual(body.data, expectedDetail);
+    assert.deepEqual(body.data, { ...expectedDetail, securityDeposit: null });
   });
 
   test('queries one ACTIVE listing by id with findFirst', async () => {
@@ -962,6 +962,11 @@ describe('POST /api/rentals', () => {
       },
       equipment: null,
       assets: [{ id: 9000, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: '2026-12-05T09:00:00.000Z' }],
+      // Add Rental form extras: none sent
+      securityDeposit: null,
+      availableFrom: null,
+      availableUntil: null,
+      notices: [],
     });
   });
 
@@ -970,7 +975,8 @@ describe('POST /api/rentals', () => {
     assert.equal(rows.length, 1);
     const { response, body } = await get(`/api/rentals/${created.id}`);
     assert.equal(response.status, 200);
-    assert.deepEqual(body.data, created);
+    const { availableFrom, availableUntil, notices, ...createdListing } = created; // fields only the create response has
+    assert.deepEqual(body.data, createdListing);
   });
 
   test('writes inside one transaction: category check, listing (+ vehicle details), assets, read back', async () => {

@@ -543,6 +543,9 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
   return listing;
 }
 
+// Bookings that count as a completed or confirmed rental of a listing
+const COUNTED_RENTAL_STATUSES = ['ACCEPTED', 'COMPLETED'];
+
 class RentalService {
   /**
    * Get rental listings owned by the authenticated user
@@ -561,11 +564,36 @@ class RentalService {
 
     const listings = await prisma.rentalListing.findMany({
       where: { providerId: provider.id },
-      select: rentalDetailSelect,
+      select: {
+        ...rentalDetailSelect,
+        // "9 rentals" on the provider's My Rentals screen: accepted and completed bookings
+        _count: { select: { bookings: { where: { status: { in: COUNTED_RENTAL_STATUSES } } } } },
+      },
       orderBy: { createdAt: 'desc' },
     });
 
-    return listings.map(toDetailItem);
+    // Listings rented out right now (an accepted booking covering this moment): "Booked"
+    const now = new Date();
+    const ongoing =
+      listings.length === 0
+        ? []
+        : await prisma.rentalBooking.groupBy({
+            by: ['rentalListingId'],
+            where: {
+              rentalListingId: { in: listings.map((listing) => listing.id) },
+              status: 'ACCEPTED',
+              startDate: { lte: now },
+              endDate: { gt: now },
+            },
+            _count: { _all: true },
+          });
+    const bookedNow = new Set(ongoing.map((row) => row.rentalListingId));
+
+    return listings.map(({ _count, ...listing }) => ({
+      ...toDetailItem(listing),
+      rentalCount: _count?.bookings ?? 0,
+      bookedNow: bookedNow.has(listing.id),
+    }));
   }
 
   /**
@@ -592,6 +620,10 @@ class RentalService {
           itemType: input.itemType,
           ...(input.vehicle && { vehicleDetail: { create: input.vehicle } }),
           ...(input.equipment && { equipmentDetail: { create: input.equipment } }),
+          // Photos uploaded with the Add Rental form (already checked to be this user's uploads); first is the cover
+          ...(input.images?.length > 0 && {
+            images: { create: input.images.map((imageUrl, index) => ({ imageUrl, isPrimary: index === 0 })) },
+          }),
         },
         select: { id: true },
       });
@@ -599,6 +631,21 @@ class RentalService {
       await tx.rentalAsset.createMany({
         data: input.assets.map((asset) => ({ ...asset, rentalListingId: listing.id })),
       });
+
+      // "Available from - until": block the days outside the range on every unit
+      if (input.availability?.blackouts?.length > 0) {
+        const assets = await tx.rentalAsset.findMany({ where: { rentalListingId: listing.id }, select: { id: true } });
+        await tx.rentalAssetBlackout.createMany({
+          data: assets.flatMap((asset) =>
+            input.availability.blackouts.map(({ startDate, endDate }) => ({
+              rentalAssetId: asset.id,
+              startDate,
+              endDate,
+              reason: input.availability.reason,
+            }))
+          ),
+        });
+      }
 
       const created = await tx.rentalListing.findUnique({
         where: { id: listing.id },
