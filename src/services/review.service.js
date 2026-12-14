@@ -142,7 +142,22 @@ class ReviewService {
         },
       });
 
-      return { review, overallRating, totalReviews };
+      const reviewerName =
+        review.user?.userProfile?.fullName ||
+        review.user?.email?.split('@')[0] ||
+        'A buyer';
+      const notification = await tx.notification.create({
+        data: {
+          recipientId: product.provider.userId,
+          type: 'SYSTEM',
+          title: 'New product review',
+          content: `${reviewerName} rated "${product.title}" ${numericRating} out of 5 stars.`,
+          referenceType: 'MARKETPLACE',
+          referenceId: numericProductId,
+        },
+      });
+
+      return { review, overallRating, totalReviews, notification };
     });
 
     return {
@@ -161,6 +176,7 @@ class ReviewService {
       },
       overallRating: result.overallRating.toFixed(1),
       totalReviews: result.totalReviews,
+      notification: result.notification,
     };
   }
 }

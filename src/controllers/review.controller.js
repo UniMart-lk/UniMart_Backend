@@ -51,11 +51,16 @@ class ReviewController {
         rating,
         comment,
       });
+      const { notification, ...reviewResult } = result;
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`user:${notification.recipientId}`).emit('notification:new', notification);
+      }
 
       return res.status(201).json({
         status: 'success',
         message: 'Review submitted successfully.',
-        data: result,
+        data: reviewResult,
       });
     } catch (error) {
       console.error('Failed to create review:', error);
