@@ -90,6 +90,36 @@ class RentalChatController {
       return sendError(res, error, 'Failed to send the rental message');
     }
   }
+
+  /**
+   * Block or unblock the other person
+   * PUT /api/rentals/conversations/:id/block  { blocked: true|false }
+   */
+  async setBlocked(req, res) {
+    const conversationId = toId(req.params.id);
+    if (!conversationId) return res.status(400).json({ status: 'error', message: 'Valid conversation ID is required.' });
+    try {
+      const safety = await rentalChatService.setBlocked(req.user.id, conversationId, req.body?.blocked);
+      return res.status(200).json({ status: 'success', data: { safety } });
+    } catch (error) {
+      return sendError(res, error, 'Failed to update the block');
+    }
+  }
+
+  /**
+   * Mute or unmute new-message notifications for this conversation
+   * PUT /api/rentals/conversations/:id/mute  { muted: true|false }
+   */
+  async setMuted(req, res) {
+    const conversationId = toId(req.params.id);
+    if (!conversationId) return res.status(400).json({ status: 'error', message: 'Valid conversation ID is required.' });
+    try {
+      const safety = await rentalChatService.setMuted(req.user.id, conversationId, req.body?.muted);
+      return res.status(200).json({ status: 'success', data: { safety } });
+    } catch (error) {
+      return sendError(res, error, 'Failed to update notifications');
+    }
+  }
 }
 
 export default new RentalChatController();

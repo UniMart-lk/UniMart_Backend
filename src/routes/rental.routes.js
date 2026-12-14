@@ -17,6 +17,8 @@ router.post('/requests/:bookingId/conversation', authenticate, (req, res) =>
 router.get('/conversations/:id/messages', authenticate, (req, res) => rentalChatController.getMessages(req, res));
 router.post('/conversations/:id/messages', authenticate, (req, res) => rentalChatController.sendMessage(req, res));
 router.post('/conversations/:id/report', authenticate, (req, res) => rentalChatController.reportParticipant(req, res));
+router.put('/conversations/:id/block', authenticate, (req, res) => rentalChatController.setBlocked(req, res));
+router.put('/conversations/:id/mute', authenticate, (req, res) => rentalChatController.setMuted(req, res));
 router.get('/:id', (req, res) => rentalController.getRentalById(req, res));
 // Renter-facing extras of the details screen: free units per day, and the provider's published reviews
 router.get('/:id/availability', (req, res) => rentalController.getPublicAvailability(req, res));
