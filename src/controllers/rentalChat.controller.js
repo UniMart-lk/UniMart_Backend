@@ -59,6 +59,24 @@ class RentalChatController {
   }
 
   /**
+   * Report the other person in a rental conversation
+   * POST /api/rentals/conversations/:id/report  { reason, details? }
+   */
+  async reportParticipant(req, res) {
+    const conversationId = toId(req.params.id);
+    if (!conversationId) return res.status(400).json({ status: 'error', message: 'Valid conversation ID is required.' });
+    try {
+      const report = await rentalChatService.reportParticipant(req.user.id, conversationId, {
+        reason: req.body?.reason,
+        details: req.body?.details,
+      });
+      return res.status(201).json({ status: 'success', message: 'Report submitted.', data: { report } });
+    } catch (error) {
+      return sendError(res, error, 'Failed to submit the report');
+    }
+  }
+
+  /**
    * Send a text message
    * POST /api/rentals/conversations/:id/messages  { text }
    */

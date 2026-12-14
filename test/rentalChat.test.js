@@ -16,18 +16,18 @@ const RENTER = 11;
 const PROVIDER = 22;
 const STRANGER = 33;
 
-const user = (id, fullName) => ({
+const user = (id, fullName, providerProfile = null) => ({
   id,
   email: `user${id}@example.test`,
   role: 'USER',
   status: 'ACTIVE',
   passwordHash: 'not-used',
-  userProfile: { fullName, profilePictureUrl: null },
-  providerProfile: null,
+  userProfile: { fullName, profilePictureUrl: null, userType: 'STUDENT' },
+  providerProfile,
 });
 const users = new Map([
   [RENTER, user(RENTER, 'Kasun Perera')],
-  [PROVIDER, user(PROVIDER, 'Sahan Perera')],
+  [PROVIDER, user(PROVIDER, 'Sahan Perera', { id: 7, providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED' })],
   [STRANGER, user(STRANGER, 'Someone Else')],
 ]);
 
@@ -71,6 +71,7 @@ let messages;
 let nextConversationId;
 let nextMessageId;
 let failWith;
+let reports;
 let server;
 let baseUrl;
 let originals;
@@ -111,6 +112,21 @@ before(async () => {
     messageUpdateMany: prisma.message.updateMany,
     messageCreate: prisma.message.create,
     transaction: prisma.$transaction,
+    reportFindFirst: prisma.report.findFirst,
+    reportCreate: prisma.report.create,
+  };
+  prisma.report.findFirst = async ({ where }) =>
+    reports.find(
+      (r) =>
+        r.reporterId === where.reporterId &&
+        r.reportedUserId === where.reportedUserId &&
+        where.status.in.includes(r.status) &&
+        r.description.includes(where.description.contains)
+    ) || null;
+  prisma.report.create = async ({ data }) => {
+    const report = { id: reports.length + 1, status: 'PENDING', createdAt: new Date(), ...data };
+    reports.push(report);
+    return report;
   };
 
   prisma.user.findUnique = async ({ where }) => users.get(where.id) || null;
@@ -181,6 +197,7 @@ after(async () => {
     create: originals.messageCreate,
   });
   prisma.$transaction = originals.transaction;
+  Object.assign(prisma.report, { findFirst: originals.reportFindFirst, create: originals.reportCreate });
   await new Promise((resolve) => server.close(resolve));
 });
 
@@ -190,6 +207,7 @@ beforeEach(() => {
   nextConversationId = 1;
   nextMessageId = 1;
   failWith = null;
+  reports = [];
 });
 
 describe('POST /api/rentals/requests/:bookingId/conversation', () => {
@@ -199,7 +217,16 @@ describe('POST /api/rentals/requests/:bookingId/conversation', () => {
     const data = res.body.data;
     assert.equal(data.conversationId, 1);
     assert.equal(data.role, 'RENTER');
-    assert.deepEqual(data.otherParticipant, { id: PROVIDER, name: 'Sahan Perera', avatar: null, role: 'PROVIDER' });
+    assert.deepEqual(data.otherParticipant, {
+      id: PROVIDER,
+      name: 'Sahan Perera',
+      avatar: null,
+      userType: 'STUDENT',
+      providerId: 7,
+      providerType: 'STUDENT_PROVIDER',
+      verified: true,
+      role: 'PROVIDER',
+    });
     assert.deepEqual(data.booking, {
       id: 5,
       bookingNumber: 'UB-2026-000005',
@@ -228,6 +255,8 @@ describe('POST /api/rentals/requests/:bookingId/conversation', () => {
     assert.equal(res.body.data.role, 'PROVIDER');
     assert.equal(res.body.data.otherParticipant.name, 'Kasun Perera');
     assert.equal(res.body.data.otherParticipant.role, 'RENTER');
+    // Renters have no public profile page
+    assert.equal(res.body.data.otherParticipant.providerId, null);
     assert.equal(conversations.length, 1);
   });
 
@@ -324,5 +353,56 @@ describe('rental messages', () => {
     assert.equal((await call('GET', '/conversations/abc/messages', RENTER)).status, 400);
     assert.equal((await call('GET', '/conversations/1/messages')).status, 401);
     assert.equal(messages.length, 0);
+  });
+});
+
+describe('POST /api/rentals/conversations/:id/report', () => {
+  test('the renter reports the provider: a PENDING USER report with the reason and details', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    const res = await call('POST', '/conversations/1/report', RENTER, { reason: 'SPAM_OR_SCAM', details: '  Asked me to pay outside the app.  ' });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.data.report.status, 'PENDING');
+    assert.deepEqual(
+      { ...reports[0], createdAt: undefined },
+      {
+        id: 1,
+        status: 'PENDING',
+        createdAt: undefined,
+        reporterId: RENTER,
+        reportedUserId: PROVIDER,
+        entityType: 'USER',
+        entityId: PROVIDER,
+        reasonType: 'FRAUD',
+        description: 'Spam or scam [rental chat 1, booking 5]: Asked me to pay outside the app.',
+      }
+    );
+  });
+
+  test('details are optional; the provider can report the renter', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    const res = await call('POST', '/conversations/1/report', PROVIDER, { reason: 'IMPERSONATION' });
+    assert.equal(res.status, 201);
+    assert.equal(reports[0].reportedUserId, RENTER);
+    assert.equal(reports[0].reasonType, 'MISLEADING');
+    assert.equal(reports[0].description, 'Impersonation [rental chat 1, booking 5]');
+  });
+
+  test('a second report while the first is open is refused with 409', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    assert.equal((await call('POST', '/conversations/1/report', RENTER, { reason: 'OTHER' })).status, 201);
+    assert.equal((await call('POST', '/conversations/1/report', RENTER, { reason: 'HARASSMENT' })).status, 409);
+    reports[0].status = 'DISMISSED';
+    assert.equal((await call('POST', '/conversations/1/report', RENTER, { reason: 'HARASSMENT' })).status, 201);
+    assert.equal(reports.length, 2);
+  });
+
+  test('bad reason or details give 400; outsiders 404; nothing stored', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    for (const body of [{}, { reason: 'RUDE' }, { reason: 'OTHER', details: 5 }, { reason: 'OTHER', details: 'x'.repeat(1001) }]) {
+      assert.equal((await call('POST', '/conversations/1/report', RENTER, body)).status, 400, JSON.stringify(body).slice(0, 40));
+    }
+    assert.equal((await call('POST', '/conversations/1/report', STRANGER, { reason: 'OTHER' })).status, 404);
+    assert.equal((await call('POST', '/conversations/1/report', undefined, { reason: 'OTHER' })).status, 401);
+    assert.equal(reports.length, 0);
   });
 });

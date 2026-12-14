@@ -35,14 +35,36 @@ const bookingSelect = {
 
 const participantSelect = {
   id: true,
-  userProfile: { select: { fullName: true, profilePictureUrl: true } },
+  userProfile: { select: { fullName: true, profilePictureUrl: true, userType: true } },
+  providerProfile: { select: { id: true, providerType: true, verificationStatus: true } },
 };
+
+// The report reasons the chat offers, and the database reason each one is stored as
+export const REPORT_REASONS = {
+  INAPPROPRIATE_MESSAGES: { label: 'Inappropriate messages', type: 'INAPPROPRIATE' },
+  HARASSMENT: { label: 'Harassment or abuse', type: 'INAPPROPRIATE' },
+  SPAM_OR_SCAM: { label: 'Spam or scam', type: 'FRAUD' },
+  FRAUD: { label: 'Fraudulent activity', type: 'FRAUD' },
+  PERSONAL_INFO: { label: 'Sharing personal info', type: 'INAPPROPRIATE' },
+  IMPERSONATION: { label: 'Impersonation', type: 'MISLEADING' },
+  OTHER: { label: 'Other', type: 'OTHER' },
+};
+export const MAX_REPORT_DETAILS = 1000;
 
 const messageSelect = { id: true, senderId: true, messageContent: true, isRead: true, readAt: true, createdAt: true };
 
 function toParticipant(user, fallbackName) {
   const name = user?.userProfile?.fullName?.trim() || fallbackName || 'UniMart user';
-  return { id: user?.id ?? null, name, avatar: user?.userProfile?.profilePictureUrl || null };
+  const provider = user?.providerProfile || null;
+  return {
+    id: user?.id ?? null,
+    name,
+    avatar: user?.userProfile?.profilePictureUrl || null,
+    userType: user?.userProfile?.userType || null,
+    providerId: provider?.id ?? null,
+    providerType: provider?.providerType || null,
+    verified: provider?.verificationStatus === 'VERIFIED',
+  };
 }
 
 function toMessage(message, userId) {
@@ -117,6 +139,8 @@ class RentalChatService {
     const otherUser = await prisma.user.findUnique({ where: { id: otherUserId }, select: participantSelect });
     const isProviderSide = userId === providerUserId;
     const other = toParticipant(otherUser, isProviderSide ? 'Renter' : booking.rentalListing.provider.displayName);
+    // A renter sees the provider's public profile; a provider has no public profile page for a renter
+    if (isProviderSide) other.providerId = null;
 
     const messages = await this.getMessages(userId, conversation.id);
     return {
@@ -149,6 +173,38 @@ class RentalChatService {
       }
     }
     return rows.reverse().map((m) => toMessage(m, userId));
+  }
+
+  /**
+   * Reports the other person in a rental conversation to the admins (stored in reports, status PENDING).
+   * One open report per conversation: a second one while the first is still PENDING is refused.
+   */
+  async reportParticipant(userId, conversationId, { reason, details }) {
+    const choice = typeof reason === 'string' ? REPORT_REASONS[reason] : undefined;
+    if (!choice) throw new RentalChatError(400, `reason must be one of: ${Object.keys(REPORT_REASONS).join(', ')}.`);
+    if (details !== undefined && details !== null && typeof details !== 'string') {
+      throw new RentalChatError(400, 'details must be text.');
+    }
+    const extra = typeof details === 'string' ? details.trim() : '';
+    if (extra.length > MAX_REPORT_DETAILS) {
+      throw new RentalChatError(400, `details can be at most ${MAX_REPORT_DETAILS} characters.`);
+    }
+    const conversation = await findConversationForUser(userId, conversationId);
+    const reportedUserId =
+      conversation.participantOneId === userId ? conversation.participantTwoId : conversation.participantOneId;
+
+    const open = await prisma.report.findFirst({
+      where: { reporterId: userId, reportedUserId, entityType: 'USER', entityId: reportedUserId, status: { in: ['PENDING', 'UNDER_REVIEW'] }, description: { contains: `[rental chat ${conversationId},` } },
+      select: { id: true },
+    });
+    if (open) throw new RentalChatError(409, 'You have already reported this person. Our team is reviewing it.');
+
+    const description = `${choice.label} [rental chat ${conversationId}, booking ${conversation.itemId}]${extra ? `: ${extra}` : ''}`;
+    const report = await prisma.report.create({
+      data: { reporterId: userId, reportedUserId, entityType: 'USER', entityId: reportedUserId, reasonType: choice.type, description },
+      select: { id: true, status: true, createdAt: true },
+    });
+    return { id: report.id, status: report.status, createdAt: report.createdAt.toISOString() };
   }
 
   /** Sends a text message in a rental conversation */
