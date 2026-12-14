@@ -554,10 +554,15 @@ class AuthService {
     const previousProfilePictureUrl = user.userProfile?.profilePictureUrl;
 
     const normalizedProvType = String(providerType || '').trim().toLowerCase();
+    const isExplicitProviderType =
+      normalizedProvType === 'student_provider' ||
+      normalizedProvType === 'student provider' ||
+      normalizedProvType === 'external_provider' ||
+      normalizedProvType === 'external provider';
+
     const shouldBeProvider =
       Boolean(isProvider) ||
-      normalizedProvType.includes('student') ||
-      normalizedProvType.includes('external') ||
+      isExplicitProviderType ||
       user.role === 'PROVIDER' ||
       Boolean(user.providerProfile);
 
