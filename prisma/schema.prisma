@@ -182,6 +182,9 @@ model User {
   notifications        Notification[]
   purchasedProducts    MarketplaceProduct[] @relation("MarketplaceBuyer")
   favoriteProducts     MarketplaceFavorite[]
+  blocksMade           UserBlock[]           @relation("BlockMadeBy")
+  blockedBy            UserBlock[]           @relation("BlockedUser")
+  rentalChatMutes      RentalChatMute[]
 
   @@index([email])
   @@index([role, status])
@@ -506,6 +509,7 @@ model Conversation {
   participantOne User      @relation("ParticipantOne", fields: [participantOneId], references: [id], onDelete: Cascade)
   participantTwo User      @relation("ParticipantTwo", fields: [participantTwoId], references: [id], onDelete: Cascade)
   messages       Message[]
+  rentalChatMutes RentalChatMute[]
 
   @@unique([participantOneId, participantTwoId, itemType, itemId])
   @@index([participantOneId])
@@ -614,4 +618,33 @@ model Notification {
   @@index([recipientId])
   @@index([isRead])
   @@map("notifications")
+}
+
+// Rental chat safety (Rentals module). A block stops either person sending
+// rental chat messages to the other; a mute stops rental chat notifications
+// for one conversation.
+model UserBlock {
+  blockerId Int      @map("blocker_id")
+  blockedId Int      @map("blocked_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  blocker User @relation("BlockMadeBy", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("BlockedUser", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@index([blockedId])
+  @@map("user_blocks")
+}
+
+model RentalChatMute {
+  userId         Int      @map("user_id")
+  conversationId Int      @map("conversation_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@id([userId, conversationId])
+  @@index([conversationId])
+  @@map("rental_chat_mutes")
 }

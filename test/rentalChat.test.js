@@ -2,6 +2,8 @@
 //   POST /api/rentals/requests/:bookingId/conversation
 //   GET  /api/rentals/conversations/:id/messages[?after=]
 //   POST /api/rentals/conversations/:id/messages
+//   POST /api/rentals/conversations/:id/report
+//   PUT  /api/rentals/conversations/:id/block | /mute
 // Runs the real Express app; the Prisma calls these routes make are replaced by in-memory stand-ins,
 // so no database is touched.
 // Run: node --test test/rentalChat.test.js
@@ -11,6 +13,7 @@ import assert from 'node:assert/strict';
 import jwt from 'jsonwebtoken';
 import app from '../src/app.js';
 import prisma from '../src/config/prisma.js';
+import { resetSafetyCheck } from '../src/services/rentalChat.service.js';
 
 const RENTER = 11;
 const PROVIDER = 22;
@@ -72,6 +75,10 @@ let nextConversationId;
 let nextMessageId;
 let failWith;
 let reports;
+let blocks;
+let mutes;
+let notifications;
+let safetyFailure;
 let server;
 let baseUrl;
 let originals;
@@ -114,6 +121,51 @@ before(async () => {
     transaction: prisma.$transaction,
     reportFindFirst: prisma.report.findFirst,
     reportCreate: prisma.report.create,
+    userBlock: prisma.userBlock,
+    rentalChatMute: prisma.rentalChatMute,
+    notificationCreate: prisma.notification.create,
+  };
+  const failSafety = () => {
+    if (safetyFailure) throw safetyFailure;
+  };
+  prisma.userBlock = {
+    findMany: async ({ where }) => {
+      failSafety();
+      return blocks.filter((b) => where.OR.some((c) => b.blockerId === c.blockerId && b.blockedId === c.blockedId));
+    },
+    upsert: async ({ create }) => {
+      failSafety();
+      if (!blocks.some((b) => b.blockerId === create.blockerId && b.blockedId === create.blockedId)) blocks.push({ ...create });
+      return create;
+    },
+    deleteMany: async ({ where }) => {
+      failSafety();
+      const before = blocks.length;
+      blocks = blocks.filter((b) => !(b.blockerId === where.blockerId && b.blockedId === where.blockedId));
+      return { count: before - blocks.length };
+    },
+  };
+  prisma.rentalChatMute = {
+    findUnique: async ({ where }) => {
+      failSafety();
+      const key = where.userId_conversationId;
+      return mutes.find((m) => m.userId === key.userId && m.conversationId === key.conversationId) || null;
+    },
+    upsert: async ({ create }) => {
+      failSafety();
+      if (!mutes.some((m) => m.userId === create.userId && m.conversationId === create.conversationId)) mutes.push({ ...create });
+      return create;
+    },
+    deleteMany: async ({ where }) => {
+      failSafety();
+      const before = mutes.length;
+      mutes = mutes.filter((m) => !(m.userId === where.userId && m.conversationId === where.conversationId));
+      return { count: before - mutes.length };
+    },
+  };
+  prisma.notification.create = async ({ data }) => {
+    notifications.push({ ...data });
+    return data;
   };
   prisma.report.findFirst = async ({ where }) =>
     reports.find(
@@ -198,6 +250,9 @@ after(async () => {
   });
   prisma.$transaction = originals.transaction;
   Object.assign(prisma.report, { findFirst: originals.reportFindFirst, create: originals.reportCreate });
+  prisma.userBlock = originals.userBlock;
+  prisma.rentalChatMute = originals.rentalChatMute;
+  prisma.notification.create = originals.notificationCreate;
   await new Promise((resolve) => server.close(resolve));
 });
 
@@ -208,6 +263,11 @@ beforeEach(() => {
   nextMessageId = 1;
   failWith = null;
   reports = [];
+  blocks = [];
+  mutes = [];
+  notifications = [];
+  safetyFailure = null;
+  resetSafetyCheck();
 });
 
 describe('POST /api/rentals/requests/:bookingId/conversation', () => {
@@ -404,5 +464,142 @@ describe('POST /api/rentals/conversations/:id/report', () => {
     assert.equal((await call('POST', '/conversations/1/report', STRANGER, { reason: 'OTHER' })).status, 404);
     assert.equal((await call('POST', '/conversations/1/report', undefined, { reason: 'OTHER' })).status, 401);
     assert.equal(reports.length, 0);
+  });
+});
+
+describe('block, mute and message notifications', () => {
+  const tableMissing = Object.assign(new Error('The table `user_blocks` does not exist'), { code: 'P2021' });
+
+  test('opening a chat reports the safety state', async () => {
+    const opened = await call('POST', '/requests/5/conversation', RENTER);
+    assert.deepEqual(opened.body.data.safety, { available: true, blockedByMe: false, blockedMe: false, muted: false });
+  });
+
+  test('a sent message notifies the receiver with a RENTAL_CHAT notification', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    assert.equal((await call('POST', '/conversations/1/messages', RENTER, { text: 'Hi, is it free?' })).status, 201);
+    assert.equal(notifications.length, 1);
+    assert.deepEqual(notifications[0], {
+      recipientId: PROVIDER,
+      type: 'NEW_MESSAGE',
+      title: 'New rental message',
+      content: 'Kasun Perera: Hi, is it free?',
+      referenceType: 'RENTAL_CHAT',
+      referenceId: 1,
+    });
+  });
+
+  test('muting stops notifications for that person only; unmuting brings them back', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    const muted = await call('PUT', '/conversations/1/mute', PROVIDER, { muted: true });
+    assert.equal(muted.status, 200);
+    assert.equal(muted.body.data.safety.muted, true);
+    await call('POST', '/conversations/1/messages', RENTER, { text: 'Hello' });
+    assert.equal(notifications.length, 0, 'provider muted: no notification');
+    await call('POST', '/conversations/1/messages', PROVIDER, { text: 'Hi' });
+    assert.equal(notifications.length, 1, 'renter did not mute');
+    assert.equal(notifications[0].recipientId, RENTER);
+    assert.equal((await call('PUT', '/conversations/1/mute', PROVIDER, { muted: false })).body.data.safety.muted, false);
+    await call('POST', '/conversations/1/messages', RENTER, { text: 'Again' });
+    assert.equal(notifications.length, 2);
+    // muting another conversation does not affect this one
+    await call('POST', '/requests/6/conversation', RENTER);
+    await call('PUT', '/conversations/2/mute', PROVIDER, { muted: true });
+    await call('POST', '/conversations/1/messages', RENTER, { text: 'Still here' });
+    assert.equal(notifications.length, 3);
+  });
+
+  test('a block stops both sides sending, in every rental chat between them, until unblocked', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    await call('POST', '/requests/6/conversation', RENTER);
+    const blocked = await call('PUT', '/conversations/1/block', RENTER, { blocked: true });
+    assert.equal(blocked.status, 200);
+    assert.deepEqual(blocked.body.data.safety, { available: true, blockedByMe: true, blockedMe: false, muted: false });
+
+    const mine = await call('POST', '/conversations/1/messages', RENTER, { text: 'x' });
+    assert.equal(mine.status, 403);
+    assert.match(mine.body.message, /Unblock/);
+    const theirs = await call('POST', '/conversations/2/messages', PROVIDER, { text: 'x' });
+    assert.equal(theirs.status, 403);
+    assert.match(theirs.body.message, /no longer message/);
+    assert.equal(messages.length, 0);
+    assert.equal(notifications.length, 0);
+
+    const providerView = await call('POST', '/requests/5/conversation', PROVIDER);
+    assert.equal(providerView.body.data.safety.blockedMe, true);
+
+    const unblocked = await call('PUT', '/conversations/1/block', RENTER, { blocked: false });
+    assert.equal(unblocked.body.data.safety.blockedByMe, false);
+    assert.equal((await call('POST', '/conversations/2/messages', PROVIDER, { text: 'Hi again' })).status, 201);
+  });
+
+  test('blocking twice is fine; bad bodies 400; outsiders 404; no sign-in 401', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    await call('PUT', '/conversations/1/block', RENTER, { blocked: true });
+    await call('PUT', '/conversations/1/block', RENTER, { blocked: true });
+    assert.equal(blocks.length, 1);
+    for (const body of [{}, { blocked: 'yes' }, { blocked: 1 }]) {
+      assert.equal((await call('PUT', '/conversations/1/block', RENTER, body)).status, 400);
+    }
+    assert.equal((await call('PUT', '/conversations/1/mute', RENTER, { muted: 'no' })).status, 400);
+    assert.equal((await call('PUT', '/conversations/1/block', STRANGER, { blocked: true })).status, 404);
+    assert.equal((await call('PUT', '/conversations/1/mute', STRANGER, { muted: true })).status, 404);
+    assert.equal((await call('PUT', '/conversations/1/mute', undefined, { muted: true })).status, 401);
+    assert.equal((await call('PUT', '/conversations/abc/block', RENTER, { blocked: true })).status, 400);
+  });
+
+  test('before the migration is applied: chat still works, block and mute say not available yet', async () => {
+    safetyFailure = tableMissing;
+    const opened = await call('POST', '/requests/5/conversation', RENTER);
+    assert.equal(opened.status, 200);
+    assert.equal(opened.body.data.safety.available, false);
+    assert.equal((await call('POST', '/conversations/1/messages', RENTER, { text: 'Works' })).status, 201);
+    assert.equal(notifications.length, 1, 'notifications still sent');
+    for (const [path, body] of [['/conversations/1/block', { blocked: true }], ['/conversations/1/mute', { muted: true }]]) {
+      const res = await call('PUT', path, RENTER, body);
+      assert.equal(res.status, 503);
+      assert.match(res.body.message, /not available yet/);
+    }
+  });
+
+  test('a missing table is remembered, so later requests skip the failing queries', async () => {
+    let tries = 0;
+    const findMany = prisma.userBlock.findMany;
+    prisma.userBlock.findMany = async (args) => {
+      tries += 1;
+      return findMany(args);
+    };
+    try {
+      safetyFailure = tableMissing;
+      await call('POST', '/requests/5/conversation', RENTER);
+      await call('POST', '/requests/5/conversation', RENTER);
+      await call('POST', '/conversations/1/messages', RENTER, { text: 'Hi' });
+      assert.equal(tries, 1);
+      safetyFailure = null;
+      resetSafetyCheck(); // e.g. five minutes later, after the migration
+      assert.equal((await call('POST', '/requests/5/conversation', RENTER)).body.data.safety.available, true);
+    } finally {
+      prisma.userBlock.findMany = findMany;
+    }
+  });
+
+  test('without the generated Prisma models it behaves the same way', async () => {
+    const saved = { blocks: prisma.userBlock, mutes: prisma.rentalChatMute };
+    prisma.userBlock = undefined;
+    try {
+      const opened = await call('POST', '/requests/5/conversation', RENTER);
+      assert.equal(opened.body.data.safety.available, false);
+      assert.equal((await call('POST', '/conversations/1/messages', RENTER, { text: 'Works' })).status, 201);
+      assert.equal((await call('PUT', '/conversations/1/block', RENTER, { blocked: true })).status, 503);
+    } finally {
+      prisma.userBlock = saved.blocks;
+      prisma.rentalChatMute = saved.mutes;
+    }
+  });
+
+  test('other database errors are not hidden as not available', async () => {
+    await call('POST', '/requests/5/conversation', RENTER);
+    safetyFailure = new Error('boom');
+    assert.equal((await call('PUT', '/conversations/1/block', RENTER, { blocked: true })).status, 500);
   });
 });
