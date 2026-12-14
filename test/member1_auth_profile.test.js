@@ -116,6 +116,34 @@ describe('Member 1: Auth & User Profile Tests', () => {
     assert.equal(body.data.user.userProfile.isCompleted, true);
   });
 
+  test('PUT /api/auth/profile keeps normal buyer as USER without creating a providerProfile or requiring admin approval', async () => {
+    const res = await fetch(`${baseUrl}/api/auth/profile`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${studentToken}`,
+      },
+      body: JSON.stringify({
+        fullName: 'Normal Buyer Verified',
+        contactNumber: '+94771234567',
+        university: 'Sabaragamuwa University of Sri Lanka',
+        faculty: 'Faculty of Computing',
+        studentRegistrationNumber: '22CSE0100',
+        studentEvidenceUrl: 'Student_ID_22CSE0100.pdf',
+        isProvider: false,
+        providerType: 'STUDENT',
+        badgeType: 'STUDENT',
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'success');
+    assert.equal(body.data.user.role, 'USER');
+    assert.equal(body.data.user.providerProfile, null);
+    assert.equal(body.data.user.userProfile.isCompleted, true);
+  });
+
   test('POST /api/auth/send-verification-otp sends OTP for new email and rejects invalid OTP on register', async () => {
     const freshEmail = `otp_${ts}@ms.sab.ac.lk`;
     const otpRes = await fetch(`${baseUrl}/api/auth/send-verification-otp`, {
