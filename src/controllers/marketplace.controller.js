@@ -196,6 +196,51 @@ class MarketplaceController {
   }
 
   /**
+   * Update and republish a provider-owned suspended listing.
+   * PATCH /api/marketplace/:id
+   */
+  async updateSuspendedProduct(req, res) {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Invalid marketplace listing ID.',
+      });
+    }
+
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'You must be logged in to edit a product.',
+      });
+    }
+
+    try {
+      const updatedProduct = await marketplaceService.updateSuspendedProduct(
+        id,
+        userId,
+        req.body || {}
+      );
+
+      return res.status(200).json({
+        status: 'success',
+        message: 'Suspended listing updated and republished successfully.',
+        data: updatedProduct,
+      });
+    } catch (error) {
+      console.error('Failed to update suspended marketplace listing:', error);
+      const statusCode = [400, 403, 404, 409].includes(error.statusCode)
+        ? error.statusCode
+        : 500;
+      return res.status(statusCode).json({
+        status: 'error',
+        message: error.message || 'Failed to update marketplace listing.',
+      });
+    }
+  }
+
+  /**
    * Upload a product image to Supabase Storage
    * POST /api/marketplace/images
    */
