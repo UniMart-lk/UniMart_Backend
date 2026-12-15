@@ -70,7 +70,7 @@ async function formatConversation(conversation, userId) {
 const chatService = {
   async createMarketplaceConversation(userId, productId) {
     const product = await prisma.marketplaceProduct.findUnique({
-      where: { id: productId },
+      where: { id: productId, status: { in: ['AVAILABLE', 'SOLD'] } },
       select: {
         id: true,
         provider: { select: { userId: true } },
