@@ -529,6 +529,7 @@ class AuthService {
       intakeBatch,
       studentRegistrationNumber,
       nicNumber,
+      dateOfBirth,
       profilePictureUrl,
       providerDisplayName,
       serviceArea,
@@ -575,8 +576,22 @@ class AuthService {
       ? false
       : normalizedProvType.includes('external') ||
         badgeType === 'EXTERNAL_PROVIDER' ||
+        badgeType === 'EXTERNAL' ||
         user.providerProfile?.providerType === 'EXTERNAL_PROVIDER' ||
         user.userProfile?.userType === 'EXTERNAL';
+
+    let parsedDateOfBirth = undefined;
+    if (dateOfBirth === null || dateOfBirth === '') {
+      parsedDateOfBirth = null;
+    } else if (dateOfBirth) {
+      const candidateDob = new Date(`${String(dateOfBirth).slice(0, 10)}T00:00:00Z`);
+      if (Number.isNaN(candidateDob.getTime())) {
+        const error = new Error('Please provide a valid date of birth in YYYY-MM-DD format.');
+        error.statusCode = 400;
+        throw error;
+      }
+      parsedDateOfBirth = candidateDob;
+    }
 
     const targetUserType = isExternalType ? 'EXTERNAL' : 'STUDENT';
     const targetProviderType = isExternalType ? 'EXTERNAL_PROVIDER' : 'STUDENT_PROVIDER';
@@ -621,6 +636,7 @@ class AuthService {
         faculty: isExternalType ? null : (faculty || null),
         universityIdNumber: isExternalType ? null : (studentRegistrationNumber || null),
         nicNumber: isExternalType ? (nicNumber || null) : null,
+        dateOfBirth: isExternalType ? (parsedDateOfBirth ?? null) : null,
         profilePictureUrl: profilePictureUrl || null,
         isCompleted: true,
         privacySettings: updatedSettings,
@@ -633,6 +649,7 @@ class AuthService {
         faculty: isExternalType ? null : (faculty !== undefined ? faculty : undefined),
         universityIdNumber: isExternalType ? null : (studentRegistrationNumber !== undefined ? studentRegistrationNumber : undefined),
         nicNumber: isExternalType ? (nicNumber !== undefined ? nicNumber : undefined) : null,
+        dateOfBirth: isExternalType ? parsedDateOfBirth : null,
         profilePictureUrl: profilePictureUrl !== undefined ? profilePictureUrl : undefined,
         isCompleted: true,
         privacySettings: updatedSettings,
@@ -698,7 +715,7 @@ class AuthService {
         .sendProfileCompletedEmail({
           to: refreshedUser.email,
           fullName: refreshedUser.userProfile?.fullName,
-          accountType: 'Student Buyer',
+          accountType: isExternalType ? 'Buyer' : 'Student Buyer',
         })
         .catch((err) => {
           console.warn('[EmailService] Profile completion email failed:', err.message);
