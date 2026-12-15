@@ -196,10 +196,10 @@ class MarketplaceController {
   }
 
   /**
-   * Update and republish a provider-owned suspended listing.
+   * Edit an active listing or submit suspended changes for review.
    * PATCH /api/marketplace/:id
    */
-  async updateSuspendedProduct(req, res) {
+  async updateProductDetails(req, res) {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id < 1) {
       return res.status(400).json({
@@ -217,7 +217,7 @@ class MarketplaceController {
     }
 
     try {
-      const updatedProduct = await marketplaceService.updateSuspendedProduct(
+      const updatedProduct = await marketplaceService.updateProductDetails(
         id,
         userId,
         req.body || {}
@@ -225,11 +225,13 @@ class MarketplaceController {
 
       return res.status(200).json({
         status: 'success',
-        message: 'Suspended listing submitted for admin review.',
+        message: updatedProduct.status === 'active'
+          ? 'Listing updated.'
+          : 'Suspended listing submitted for admin review.',
         data: updatedProduct,
       });
     } catch (error) {
-      console.error('Failed to update suspended marketplace listing:', error);
+      console.error('Failed to update marketplace listing:', error);
       const statusCode = [400, 403, 404, 409].includes(error.statusCode)
         ? error.statusCode
         : 500;
