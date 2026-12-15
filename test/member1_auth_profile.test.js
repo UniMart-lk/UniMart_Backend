@@ -10,6 +10,7 @@ import emailService from '../src/services/email.service.js';
 
 let server;
 let baseUrl;
+const createdTestEmails = [];
 
 before(async () => {
   await new Promise((resolve) => {
@@ -22,6 +23,12 @@ before(async () => {
 });
 
 after(async () => {
+  if (createdTestEmails.length > 0) {
+    await prisma.user.deleteMany({
+      where: { email: { in: createdTestEmails } },
+    });
+  }
+  await prisma.$disconnect();
   if (server) {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -30,6 +37,7 @@ after(async () => {
 describe('Member 1: Auth & User Profile Tests', () => {
   const ts = Date.now();
   const testStudentEmail = `student_${ts}@ms.sab.ac.lk`;
+  createdTestEmails.push(testStudentEmail);
   let studentToken = null;
 
   test('POST /api/auth/register creates user with isCompleted = false', async () => {
@@ -185,6 +193,7 @@ describe('Member 1: Auth & User Profile Tests', () => {
 describe('Member 1: Provider Flow Tests', () => {
   const ts = Date.now();
   const testProviderEmail = `prov_${ts}@ms.sab.ac.lk`;
+  createdTestEmails.push(testProviderEmail);
   let providerToken = null;
 
   test('POST /api/providers/register creates provider with PENDING status', async () => {
@@ -209,6 +218,7 @@ describe('Member 1: Provider Flow Tests', () => {
 
   test('POST /api/auth/register saves STUDENT_PROVIDER academic details only for student providers and EXTERNAL_PROVIDER without academic details', async () => {
     const studEmail = `22cse9${String(ts).slice(-3)}@ms.sab.ac.lk`;
+    createdTestEmails.push(studEmail);
     const studRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -239,6 +249,7 @@ describe('Member 1: Provider Flow Tests', () => {
     assert.equal(studBody.data.user.userProfile.universityIdNumber, '22CSE9001');
 
     const extEmail = `extprov_${ts}@gmail.com`;
+    createdTestEmails.push(extEmail);
     const extRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -444,7 +455,7 @@ describe('Member 1: Categories & Admin Tests', () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        email: 'dilshan@campus.ac.lk',
+        email: createdTestEmails[0],
         password: 'Password123!',
       }),
     });
@@ -465,6 +476,7 @@ describe('Member 1: Categories & Admin Tests', () => {
 
     // Create a temporary test user for status toggle & delete verification
     const tempEmail = `um_test_${Date.now()}@ms.sab.ac.lk`;
+    createdTestEmails.push(tempEmail);
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
