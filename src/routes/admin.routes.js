@@ -1,4 +1,6 @@
 import { listMarketplaceReports, reviewReport } from '../controllers/marketplaceReports.controller.js';
+import reviewController from '../controllers/review.controller.js';
+import { dashboard, dashboardDetails } from '../controllers/dashboard.controller.js';
 import { Router } from 'express';
 import adminController from '../controllers/admin.controller.js';
 import { authenticate, authorize } from '../middlewares/auth.middleware.js';
@@ -7,6 +9,10 @@ const router = Router();
 
 // In development or demo, allow authenticated access or require ADMIN role
 const requireAdmin = [authenticate, authorize('ADMIN')];
+
+router.get('/reviews', requireAdmin, reviewController.adminReviews);
+router.patch('/reviews/:id', requireAdmin, reviewController.adminReviews);
+router.delete('/reviews/:id', requireAdmin, reviewController.adminReviews);
 
 router.get('/marketplace-reports', requireAdmin, listMarketplaceReports);
 router.patch('/marketplace-listings/:id/reports/:reportId', requireAdmin, reviewReport);
@@ -40,6 +46,8 @@ router.patch('/users/:id/status', requireAdmin, (req, res) => adminController.up
 router.delete('/users/:id', requireAdmin, (req, res) => adminController.deleteUser(req, res));
 
 // Analytics summary
+router.get('/analytics/dashboard', requireAdmin, dashboard);
+router.get('/analytics/dashboard/:kind', requireAdmin, dashboardDetails);
 router.get('/analytics/metrics', requireAdmin, (req, res) => adminController.getMetrics(req, res));
 
 export default router;
