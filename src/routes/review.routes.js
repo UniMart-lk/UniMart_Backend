@@ -4,6 +4,10 @@ import { authenticate } from '../middlewares/auth.middleware.js';
 
 const router = Router();
 
+router.get('/mine/editable', authenticate, reviewController.ownReviews);
+router.patch('/:id', authenticate, reviewController.ownReviews);
+router.delete('/:id', authenticate, reviewController.ownReviews);
+
 router.get('/eligibility/:productId', authenticate, (req, res) =>
   reviewController.checkEligibility(req, res)
 );

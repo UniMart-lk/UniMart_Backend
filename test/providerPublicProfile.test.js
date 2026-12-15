@@ -1,18 +1,25 @@
+import './support/offline-database.js';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import providerController from '../src/controllers/provider.controller.js';
 import marketplaceService from '../src/services/marketplace.service.js';
 import prisma from '../src/config/prisma.js';
 
+const originalRentals = prisma.rentalListing.findMany;
+const originalBookings = prisma.rentalBooking.count;
 const originalFindUnique = prisma.providerProfile.findUnique;
 const originalGetProviderProducts = marketplaceService.getProviderProducts;
 
 after(() => {
+  prisma.rentalListing.findMany = originalRentals;
+  prisma.rentalBooking.count = originalBookings;
   prisma.providerProfile.findUnique = originalFindUnique;
   marketplaceService.getProviderProducts = originalGetProviderProducts;
 });
 
 test('public provider profile includes ratings, reviews, and available products', async () => {
+  prisma.rentalListing.findMany = async () => [];
+  prisma.rentalBooking.count = async () => 0;
   const createdAt = new Date('2024-06-15T00:00:00.000Z');
   prisma.providerProfile.findUnique = async ({ where }) => {
     assert.deepEqual(where, { id: 8 });
