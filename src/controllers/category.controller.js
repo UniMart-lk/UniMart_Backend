@@ -1,6 +1,18 @@
 import prisma from '../config/prisma.js';
 
 class CategoryController {
+  async listForAdmin(req, res) {
+    try {
+      const categories = await prisma.category.findMany({
+        include: { _count: { select: { marketplaceProducts: true, rentalListings: true } } },
+        orderBy: { name: 'asc' },
+      });
+      return res.json({ data: { categories } });
+    } catch {
+      return res.status(500).json({ message: 'Could not load categories.' });
+    }
+  }
+
   /**
    * List all categories (optionally filter by type: MARKETPLACE or RENTAL)
    * GET /api/categories
@@ -112,6 +124,7 @@ class CategoryController {
         data: { category },
       });
     } catch (error) {
+      if (error.code === 'P2002') return res.status(409).json({ message: 'This slug is already in use.' });
       return res.status(500).json({
         status: 'error',
         message: error.message || 'Internal server error while creating category.',
@@ -152,6 +165,7 @@ class CategoryController {
         data: { category: updated },
       });
     } catch (error) {
+      if (error.code === 'P2002') return res.status(409).json({ message: 'This slug is already in use.' });
       return res.status(500).json({
         status: 'error',
         message: error.message || 'Internal server error while updating category.',

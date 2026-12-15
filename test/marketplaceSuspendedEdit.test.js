@@ -119,7 +119,7 @@ beforeEach(() => {
 });
 
 test('updates a provider-owned suspended listing and submits replacement photos for review', async () => {
-  const updated = await marketplaceService.updateSuspendedProduct(41, 18, payload);
+  const updated = await marketplaceService.updateProductDetails(41, 18, payload);
 
   assert.equal(updated.id, '41');
   assert.equal(updated.status, 'pending_review');
@@ -134,7 +134,7 @@ test('updates a provider-owned suspended listing and submits replacement photos 
 
 test('rejects edits from anyone other than the listing provider', async () => {
   await assert.rejects(
-    marketplaceService.updateSuspendedProduct(41, 99, payload),
+    marketplaceService.updateProductDetails(41, 99, payload),
     (error) => error.statusCode === 403
   );
   assert.equal(updateCalls, 0);
@@ -144,7 +144,7 @@ test('does not republish a listing that is no longer suspended', async () => {
   product = makeProduct('AVAILABLE');
 
   await assert.rejects(
-    marketplaceService.updateSuspendedProduct(41, 18, payload),
+    marketplaceService.updateProductDetails(41, 18, payload),
     (error) => error.statusCode === 409
   );
   assert.equal(updateCalls, 0);
@@ -152,7 +152,7 @@ test('does not republish a listing that is no longer suspended', async () => {
 
 test('requires replacement photos before republishing', async () => {
   await assert.rejects(
-    marketplaceService.updateSuspendedProduct(41, 18, { ...payload, photos: [] }),
+    marketplaceService.updateProductDetails(41, 18, { ...payload, photos: [] }),
     (error) => error.statusCode === 400
   );
   assert.equal(transactionCalls, 0);
@@ -180,4 +180,20 @@ test('My Listings flags open reports once without changing availability or expos
   assert.deepEqual(listings.map(p => [p.status, p.hasPendingReport]), [['active', true], ['reported', false]]);
   reports = [];
   assert.equal((await marketplaceService.getMyListings(18))[0].hasPendingReport, false);
+});
+
+test('owner edits an active listing in place and cannot bypass suspension', async () => {
+  const changes = { ...payload, expectedStatus: 'AVAILABLE' };
+  product = makeProduct('AVAILABLE');
+  await assert.rejects(marketplaceService.updateProductDetails(41, 99, changes), { statusCode: 403 });
+  const updated = await marketplaceService.updateProductDetails(41, 18, changes);
+  assert.equal(updated.id, '41');
+  assert.equal(updated.status, 'active');
+  assert.equal(updated.title, payload.title);
+  assert.deepEqual(updated.images, payload.photos);
+  for (const status of ['DEACTIVATED', 'SOLD', 'PENDING_REVIEW', 'REPORTED']) {
+    product = makeProduct(status);
+    await assert.rejects(marketplaceService.updateProductDetails(41, 18, changes), { statusCode: 409 });
+  }
+  assert.equal(updateCalls, 1);
 });
