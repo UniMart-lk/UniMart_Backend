@@ -1,3 +1,4 @@
+import { submitReport } from '../controllers/marketplaceReports.controller.js';
 import { Router } from 'express';
 import marketplaceController from '../controllers/marketplace.controller.js';
 import { authenticate, optionalAuthenticate } from '../middlewares/auth.middleware.js';
@@ -36,7 +37,9 @@ router.get('/:id', (req, res) => marketplaceController.getProductById(req, res))
 // Create a new product listing (authenticated)
 router.post('/', authenticate, (req, res) => marketplaceController.createProduct(req, res));
 
-// Update a suspended product and republish it (authenticated)
+router.post('/:id/reports', authenticate, submitReport);
+
+// Submit edits for admin review
 router.patch('/:id', authenticate, (req, res) =>
   marketplaceController.updateSuspendedProduct(req, res)
 );

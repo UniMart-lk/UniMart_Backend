@@ -225,7 +225,7 @@ class MarketplaceController {
 
       return res.status(200).json({
         status: 'success',
-        message: 'Suspended listing updated and republished successfully.',
+        message: 'Suspended listing submitted for admin review.',
         data: updatedProduct,
       });
     } catch (error) {

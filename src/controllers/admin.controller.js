@@ -12,7 +12,7 @@ class AdminController {
       const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
       const skip = (page - 1) * limit;
       const { search, status, category, sort } = req.query;
-      const allowedStatuses = ['AVAILABLE', 'SOLD', 'DEACTIVATED', 'REPORTED'];
+      const allowedStatuses = ['AVAILABLE', 'SOLD', 'DEACTIVATED', 'REPORTED', 'OPEN_REPORTS', 'PENDING_REVIEW'];
 
       if (status && !allowedStatuses.includes(String(status).toUpperCase())) {
         return res.status(400).json({
@@ -42,7 +42,7 @@ class AdminController {
       const where = {};
       if (status) {
         const normalizedStatus = String(status).toUpperCase();
-        if (normalizedStatus === 'REPORTED') {
+        if (normalizedStatus === 'OPEN_REPORTS') {
           where.id = { in: reportedListingIds };
         } else {
           where.status = normalizedStatus;
@@ -86,7 +86,7 @@ class AdminController {
         Object.assign(baseWhere, { OR: where.OR });
       }
 
-      const [listings, total, allCount, availableCount, soldCount, deactivatedCount, reportedCount, categories] =
+      const [listings, total, allCount, availableCount, soldCount, deactivatedCount, pendingCount, reportedCount, openReportCount, categories] =
         await Promise.all([
           prisma.marketplaceProduct.findMany({
             where,
@@ -136,6 +136,8 @@ class AdminController {
           prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'AVAILABLE' } }),
           prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'SOLD' } }),
           prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'DEACTIVATED' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'PENDING_REVIEW' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'REPORTED' } }),
           reportedListingIds.length
             ? prisma.marketplaceProduct.count({
                 where: { ...baseWhere, id: { in: reportedListingIds } },
@@ -173,6 +175,8 @@ class AdminController {
           sold: soldCount,
           deactivated: deactivatedCount,
           reported: reportedCount,
+          pending: pendingCount,
+          openReports: openReportCount,
         },
         data: { listings: data, categories },
       });
@@ -322,14 +326,14 @@ class AdminController {
         if (!listing) return null;
 
         if (
-          (status === 'DEACTIVATED' && listing.status !== 'AVAILABLE') ||
-          (status === 'AVAILABLE' && listing.status !== 'DEACTIVATED')
+          (status === 'DEACTIVATED' && !['AVAILABLE', 'PENDING_REVIEW'].includes(listing.status)) ||
+          (status === 'AVAILABLE' && !['DEACTIVATED', 'PENDING_REVIEW'].includes(listing.status))
         ) {
           return { invalidTransition: true, currentStatus: listing.status };
         }
 
         const updatedListing = await tx.marketplaceProduct.update({
-          where: { id: listingId },
+          where: { id: listingId, status: listing.status },
           data: { status },
         });
 
