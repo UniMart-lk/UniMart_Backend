@@ -39,9 +39,9 @@ router.post('/', authenticate, (req, res) => marketplaceController.createProduct
 
 router.post('/:id/reports', authenticate, submitReport);
 
-// Submit edits for admin review
+// Update an active listing or submit suspended edits for review
 router.patch('/:id', authenticate, (req, res) =>
-  marketplaceController.updateSuspendedProduct(req, res)
+  marketplaceController.updateProductDetails(req, res)
 );
 
 // Update product status (e.g. mark as sold) (authenticated)

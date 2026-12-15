@@ -22,6 +22,16 @@ const reverseConditionMap = {
   used: 'USED',
 };
 
+async function activeMarketplaceCategory(db, name) {
+  const category = await db.category.findFirst({
+    where: { type: 'MARKETPLACE', name, isActive: true },
+  });
+  if (!category) {
+    throw marketplaceServiceError('This category is unavailable. Select an active marketplace category.', 400);
+  }
+  return category;
+}
+
 function marketplaceServiceError(message, statusCode) {
   const error = new Error(message);
   error.statusCode = statusCode;
@@ -300,6 +310,8 @@ class MarketplaceService {
       throw new Error('Title, price, category, condition, and location are required.');
     }
 
+    const categoryRecord = await activeMarketplaceCategory(prisma, category);
+
     // Ensure user has a provider profile
     let provider = await prisma.providerProfile.findUnique({
       where: { userId },
@@ -324,27 +336,6 @@ class MarketplaceService {
           verificationStatus: 'VERIFIED',
           overallRating: 5.0,
           totalReviews: 1,
-        },
-      });
-    }
-
-    // Find or create category
-    let categoryRecord = await prisma.category.findFirst({
-      where: {
-        OR: [
-          { name: { equals: category } },
-          { slug: { equals: category.toLowerCase().replace(/\s+/g, '-') } },
-        ],
-      },
-    });
-
-    if (!categoryRecord) {
-      categoryRecord = await prisma.category.create({
-        data: {
-          name: category,
-          slug: category.toLowerCase().replace(/\s+/g, '-'),
-          type: 'MARKETPLACE',
-          description: `${category} items`,
         },
       });
     }
@@ -393,13 +384,13 @@ class MarketplaceService {
   }
 
   /**
-   * Update a provider-owned suspended listing and republish it.
+   * Update an owned listing in place, submitting suspended edits for review.
    * @param {number} id
    * @param {number} userId
    * @param {Object} data
    * @returns {Object}
    */
-  async updateSuspendedProduct(id, userId, data = {}) {
+  async updateProductDetails(id, userId, data = {}) {
     const title = typeof data.title === 'string' ? data.title.trim() : '';
     const description = typeof data.description === 'string' ? data.description.trim() : '';
     const location = typeof data.location === 'string' ? data.location.trim() : '';
@@ -444,7 +435,6 @@ class MarketplaceService {
     const mappedCondition =
       reverseConditionMap[condition] ||
       reverseConditionMap[condition.toLowerCase()];
-    const categorySlug = category.toLowerCase().replace(/\s+/g, '-');
     const detailedAddress =
       typeof data.detailedAddress === 'string' ? data.detailedAddress.trim() : '';
     const locationDetails =
@@ -479,39 +469,22 @@ class MarketplaceService {
           403
         );
       }
-      if (listing.status !== 'DEACTIVATED') {
+      const activeEdit = data.expectedStatus === 'AVAILABLE';
+      const expectedStatus = activeEdit ? 'AVAILABLE' : 'DEACTIVATED';
+      if (listing.status !== expectedStatus) {
         throw marketplaceServiceError(
-          'Only suspended listings can be edited and republished here.',
+          'Listing status changed. Refresh your listings before editing.',
           409
         );
       }
 
-      let categoryRecord = await tx.category.findFirst({
-        where: {
-          type: 'MARKETPLACE',
-          OR: [
-            { name: { equals: category } },
-            { slug: { equals: categorySlug } },
-          ],
-        },
-      });
-
-      if (!categoryRecord) {
-        categoryRecord = await tx.category.create({
-          data: {
-            name: category,
-            slug: categorySlug,
-            type: 'MARKETPLACE',
-            description: `${category} items`,
-          },
-        });
-      }
+      const categoryRecord = await activeMarketplaceCategory(tx, category);
 
       const updateResult = await tx.marketplaceProduct.updateMany({
         where: {
           id,
           providerId: listing.providerId,
-          status: 'DEACTIVATED',
+          status: expectedStatus,
         },
         data: {
           categoryId: categoryRecord.id,
@@ -520,7 +493,7 @@ class MarketplaceService {
           price,
           condition: mappedCondition,
           location,
-          status: 'PENDING_REVIEW',
+          status: activeEdit ? 'AVAILABLE' : 'PENDING_REVIEW',
           details: Array.isArray(data.details) ? data.details : [],
           locationDetails,
           allowNegotiation: data.allowNegotiation !== false,
@@ -529,7 +502,7 @@ class MarketplaceService {
 
       if (updateResult.count !== 1) {
         throw marketplaceServiceError(
-          'This listing is no longer suspended and cannot be republished.',
+          'The listing changed before your edits could be saved.',
           409
         );
       }
