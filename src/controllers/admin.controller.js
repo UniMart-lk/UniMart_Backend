@@ -1279,36 +1279,247 @@ class AdminController {
    */
   async getMetrics(req, res) {
     try {
+      const now = new Date();
+      const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+      const thirtyDaysAgo = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
+
       const [
         totalUsers,
+        totalBuyers,
+        newBuyersThisWeek,
         totalStudents,
         totalProviders,
         pendingProviders,
         verifiedProviders,
+        newProvidersThisWeek,
         totalProducts,
+        activeProducts,
         totalRentals,
+        activeRentals,
+        newProductsThisWeek,
+        newRentalsThisWeek,
+        pendingReports,
+        productGroups,
+        rentalGroups,
+        categories,
+        allUsersDates,
+        recentUsers,
+        recentProviders,
+        recentBookings,
+        recentReports,
       ] = await Promise.all([
         prisma.user.count(),
+        prisma.user.count({ where: { role: 'USER' } }),
+        prisma.user.count({ where: { role: 'USER', createdAt: { gte: sevenDaysAgo } } }),
         prisma.userProfile.count({ where: { userType: 'STUDENT' } }),
         prisma.providerProfile.count(),
         prisma.providerProfile.count({ where: { verificationStatus: 'PENDING' } }),
         prisma.providerProfile.count({ where: { verificationStatus: 'VERIFIED' } }),
+        prisma.providerProfile.count({
+          where: { verificationStatus: 'VERIFIED', createdAt: { gte: sevenDaysAgo } },
+        }),
         prisma.marketplaceProduct.count().catch(() => 0),
+        prisma.marketplaceProduct.count({ where: { status: 'AVAILABLE' } }).catch(() => 0),
         prisma.rentalListing.count().catch(() => 0),
+        prisma.rentalListing.count({ where: { status: 'ACTIVE' } }).catch(() => 0),
+        prisma.marketplaceProduct
+          .count({ where: { createdAt: { gte: sevenDaysAgo } } })
+          .catch(() => 0),
+        prisma.rentalListing
+          .count({ where: { createdAt: { gte: sevenDaysAgo } } })
+          .catch(() => 0),
+        prisma.report
+          .count({ where: { status: { in: ['PENDING', 'UNDER_REVIEW'] } } })
+          .catch(() => 0),
+        prisma.marketplaceProduct
+          .groupBy({ by: ['categoryId'], _count: { id: true } })
+          .catch(() => []),
+        prisma.rentalListing
+          .groupBy({ by: ['categoryId'], _count: { id: true } })
+          .catch(() => []),
+        prisma.category
+          .findMany({ select: { id: true, name: true } })
+          .catch(() => []),
+        prisma.user.findMany({
+          where: { role: { not: 'ADMIN' } },
+          select: { createdAt: true },
+          orderBy: { createdAt: 'asc' },
+        }),
+        prisma.user.findMany({
+          where: { role: 'USER' },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: {
+            id: true,
+            email: true,
+            status: true,
+            createdAt: true,
+            userProfile: { select: { fullName: true } },
+          },
+        }),
+        prisma.providerProfile.findMany({
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: {
+            id: true,
+            displayName: true,
+            verificationStatus: true,
+            createdAt: true,
+            user: {
+              select: {
+                email: true,
+                userProfile: { select: { fullName: true } },
+              },
+            },
+          },
+        }),
+        prisma.rentalBooking
+          .findMany({
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+            select: {
+              id: true,
+              status: true,
+              createdAt: true,
+              user: {
+                select: {
+                  email: true,
+                  userProfile: { select: { fullName: true } },
+                },
+              },
+              rentalListing: { select: { title: true } },
+            },
+          })
+          .catch(() => []),
+        prisma.report
+          .findMany({
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+            select: {
+              id: true,
+              status: true,
+              entityType: true,
+              createdAt: true,
+              reporter: {
+                select: {
+                  email: true,
+                  userProfile: { select: { fullName: true } },
+                },
+              },
+            },
+          })
+          .catch(() => []),
       ]);
+
+      // Listings by category breakdown
+      const categoryNameById = new Map(categories.map((c) => [c.id, c.name]));
+      const categoryCountMap = new Map();
+      for (const g of [...productGroups, ...rentalGroups]) {
+        const name = categoryNameById.get(g.categoryId) || 'Other';
+        categoryCountMap.set(name, (categoryCountMap.get(name) || 0) + g._count.id);
+      }
+      const listingsByCategory = [...categoryCountMap.entries()]
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => b.count - a.count);
+
+      // 30-day cumulative user growth (8 evenly-spaced points up to today)
+      const userGrowth = [];
+      const bucketCount = 8;
+      for (let i = 0; i < bucketCount; i++) {
+        const pointDate = new Date(
+          thirtyDaysAgo.getTime() +
+            ((now.getTime() - thirtyDaysAgo.getTime()) * i) / (bucketCount - 1)
+        );
+        const countUpToDate = allUsersDates.filter(
+          (u) => new Date(u.createdAt).getTime() <= pointDate.getTime()
+        ).length;
+        userGrowth.push({
+          date: pointDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+          value: countUpToDate,
+        });
+      }
+
+      // Recent activity feed from live records
+      const formatTime = (dt) =>
+        new Date(dt).toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+        });
+
+      const activityItems = [
+        ...recentUsers.map((u) => ({
+          id: `user-${u.id}`,
+          timestamp: new Date(u.createdAt).getTime(),
+          time: formatTime(u.createdAt),
+          user: u.userProfile?.fullName || u.email,
+          action: 'Registered buyer account',
+          status: u.status === 'ACTIVE' ? 'Published' : 'Pending',
+        })),
+        ...recentProviders.map((p) => ({
+          id: `prov-${p.id}`,
+          timestamp: new Date(p.createdAt).getTime(),
+          time: formatTime(p.createdAt),
+          user: p.user?.userProfile?.fullName || p.displayName || p.user?.email,
+          action:
+            p.verificationStatus === 'VERIFIED'
+              ? 'Verified provider account'
+              : 'Submitted provider verification',
+          status:
+            p.verificationStatus === 'VERIFIED'
+              ? 'Accepted'
+              : p.verificationStatus === 'REJECTED'
+                ? 'Flagged'
+                : 'Pending',
+        })),
+        ...recentBookings.map((b) => ({
+          id: `booking-${b.id}`,
+          timestamp: new Date(b.createdAt).getTime(),
+          time: formatTime(b.createdAt),
+          user: b.user?.userProfile?.fullName || b.user?.email || 'User',
+          action: `Submitted rental request${b.rentalListing?.title ? ` (${b.rentalListing.title})` : ''}`,
+          status:
+            b.status === 'ACCEPTED' || b.status === 'COMPLETED'
+              ? 'Accepted'
+              : b.status === 'REJECTED' || b.status === 'CANCELLED'
+                ? 'Flagged'
+                : 'Pending',
+        })),
+        ...recentReports.map((r) => ({
+          id: `report-${r.id}`,
+          timestamp: new Date(r.createdAt).getTime(),
+          time: formatTime(r.createdAt),
+          user: r.reporter?.userProfile?.fullName || r.reporter?.email || 'User',
+          action: `Reported a ${String(r.entityType || 'listing').toLowerCase().replace(/_/g, ' ')}`,
+          status: r.status === 'RESOLVED' ? 'Accepted' : 'Flagged',
+        })),
+      ]
+        .sort((a, b) => b.timestamp - a.timestamp)
+        .slice(0, 10)
+        .map(({ timestamp: _ts, ...rest }) => rest);
 
       return res.status(200).json({
         status: 'success',
         data: {
           metrics: {
             totalUsers,
+            totalBuyers,
+            newBuyersThisWeek,
             totalStudents,
             totalProviders,
             pendingProviders,
             verifiedProviders,
+            newProvidersThisWeek,
             totalProducts,
+            activeProducts,
             totalRentals,
+            activeRentals,
+            activeListings: activeProducts + activeRentals,
+            newListingsThisWeek: newProductsThisWeek + newRentalsThisWeek,
+            pendingReports,
           },
+          listingsByCategory,
+          userGrowth,
+          recentActivity: activityItems,
           generatedAt: new Date(),
         },
       });
