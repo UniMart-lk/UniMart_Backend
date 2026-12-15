@@ -520,7 +520,7 @@ class MarketplaceService {
           price,
           condition: mappedCondition,
           location,
-          status: 'AVAILABLE',
+          status: 'PENDING_REVIEW',
           details: Array.isArray(data.details) ? data.details : [],
           locationDetails,
           allowNegotiation: data.allowNegotiation !== false,
@@ -574,7 +574,21 @@ class MarketplaceService {
       orderBy: { createdAt: 'desc' },
     });
 
-    return products.map(toDetailedProduct);
+    if (!products.length) return [];
+
+    const pendingReports = await prisma.report.findMany({
+      where: {
+        entityType: 'MARKETPLACE_LISTING',
+        entityId: { in: products.map(product => product.id) },
+        status: { in: ['PENDING', 'UNDER_REVIEW'] },
+      },
+      select: { entityId: true },
+    });
+    const pendingIds = new Set(pendingReports.map(report => report.entityId));
+    return products.map(product => ({
+      ...toDetailedProduct(product),
+      hasPendingReport: product.status !== 'REPORTED' && pendingIds.has(product.id),
+    }));
   }
 
   async getProviderProducts(providerId) {
@@ -726,7 +740,7 @@ class MarketplaceService {
     if (product.provider.userId !== userId) {
       throw new Error('You do not have permission to update this product.');
     }
-    if (product.status === 'DEACTIVATED') {
+    if (!['AVAILABLE', 'SOLD'].includes(product.status)) {
       throw new Error(
         'This listing was suspended by an administrator and cannot be changed by the provider.'
       );
@@ -766,7 +780,7 @@ class MarketplaceService {
     }
 
     const updated = await prisma.marketplaceProduct.update({
-      where: { id },
+      where: { id, status: product.status },
       data: {
         status: normalizedStatus,
         buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,

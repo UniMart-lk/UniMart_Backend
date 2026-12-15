@@ -59,6 +59,8 @@ enum ProductStatus {
   AVAILABLE
   SOLD
   DEACTIVATED
+  PENDING_REVIEW
+  REPORTED
 }
 
 enum RentalPeriod {

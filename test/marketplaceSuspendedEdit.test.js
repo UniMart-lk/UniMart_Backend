@@ -118,11 +118,11 @@ beforeEach(() => {
   updateCalls = 0;
 });
 
-test('updates a provider-owned suspended listing and republishes its replacement photos', async () => {
+test('updates a provider-owned suspended listing and submits replacement photos for review', async () => {
   const updated = await marketplaceService.updateSuspendedProduct(41, 18, payload);
 
   assert.equal(updated.id, '41');
-  assert.equal(updated.status, 'active');
+  assert.equal(updated.status, 'pending_review');
   assert.equal(updated.title, 'Updated Router');
   assert.equal(updated.numericPrice, 12000);
   assert.equal(updated.allowNegotiation, false);
@@ -156,4 +156,28 @@ test('requires replacement photos before republishing', async () => {
     (error) => error.statusCode === 400
   );
   assert.equal(transactionCalls, 0);
+});
+
+test('My Listings flags open reports once without changing availability or exposing report details', async t => {
+  const original = [prisma.providerProfile.findUnique, prisma.marketplaceProduct.findMany, prisma.report.findMany];
+  t.after(() => {
+    [prisma.providerProfile.findUnique, prisma.marketplaceProduct.findMany, prisma.report.findMany] = original;
+  });
+  prisma.providerProfile.findUnique = async () => ({ id: 8 });
+  prisma.marketplaceProduct.findMany = async ({ where }) => {
+    assert.equal(where.providerId, 8);
+    return [makeProduct('AVAILABLE'), { ...makeProduct('REPORTED'), id: 42 }];
+  };
+  let reports = [{ entityId: 41 }, { entityId: 41 }, { entityId: 42 }];
+  prisma.report.findMany = async ({ where, select }) => {
+    assert.equal(where.entityType, 'MARKETPLACE_LISTING');
+    assert.deepEqual(where.entityId.in, [41, 42]);
+    assert.deepEqual(where.status.in, ['PENDING', 'UNDER_REVIEW']);
+    assert.deepEqual(select, { entityId: true });
+    return reports;
+  };
+  const listings = await marketplaceService.getMyListings(18);
+  assert.deepEqual(listings.map(p => [p.status, p.hasPendingReport]), [['active', true], ['reported', false]]);
+  reports = [];
+  assert.equal((await marketplaceService.getMyListings(18))[0].hasPendingReport, false);
 });

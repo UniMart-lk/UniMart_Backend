@@ -1,3 +1,4 @@
+import { listMarketplaceReports, reviewReport } from '../controllers/marketplaceReports.controller.js';
 import { Router } from 'express';
 import adminController from '../controllers/admin.controller.js';
 import { authenticate, authorize } from '../middlewares/auth.middleware.js';
@@ -6,6 +7,9 @@ const router = Router();
 
 // In development or demo, allow authenticated access or require ADMIN role
 const requireAdmin = [authenticate, authorize('ADMIN')];
+
+router.get('/marketplace-reports', requireAdmin, listMarketplaceReports);
+router.patch('/marketplace-listings/:id/reports/:reportId', requireAdmin, reviewReport);
 
 // Marketplace listing inspection
 router.get('/marketplace-listings', requireAdmin, (req, res) =>
