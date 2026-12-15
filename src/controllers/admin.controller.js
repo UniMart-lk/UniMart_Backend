@@ -72,6 +72,12 @@ class AdminController {
             },
           },
         ];
+        // Prefixing an ID with # excludes unrelated numeric matches in listing text.
+        if (/^#?[0-9]+$/.test(term)) {
+          const id = Number(term.replace(/^#/, ''));
+          const matches = id > 0 && id <= 2147483647 ? [{ id }] : [];
+          where.OR = term.startsWith('#') ? matches : [...matches, ...where.OR];
+        }
       }
 
       let orderBy = { createdAt: 'desc' };
