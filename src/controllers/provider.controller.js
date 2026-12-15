@@ -289,6 +289,7 @@ class ProviderController {
         where: { id: providerId },
         select: {
           id: true,
+          userId: true,
           providerType: true,
           displayName: true,
           description: true,
@@ -339,7 +340,31 @@ class ProviderController {
         });
       }
 
-      const products = await marketplaceService.getProviderProducts(providerId);
+      const [products, rentals, bookingsCount] = await Promise.all([
+        marketplaceService.getProviderProducts(providerId),
+        prisma.rentalListing.findMany({
+          where: { providerId, status: 'ACTIVE' },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+          select: {
+            id: true,
+            title: true,
+            condition: true,
+            rentalPrice: true,
+            rentalPeriod: true,
+            itemType: true,
+            images: {
+              select: { id: true, imageUrl: true, isPrimary: true },
+              orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+              take: 1,
+            },
+          },
+        }),
+        prisma.rentalBooking.count({
+          where: { rentalListing: { providerId } },
+        }),
+      ]);
+
       const fullName = provider.user.userProfile?.fullName || provider.displayName;
       const publicProvider = {
         ...provider,
@@ -347,6 +372,9 @@ class ProviderController {
         avatarUrl: provider.user.userProfile?.profilePictureUrl || null,
         university: provider.user.userProfile?.university || null,
         rating: Number(provider.overallRating || 0),
+        bookingsCount,
+        listingsCount: products.length,
+        rentalsCount: rentals.length,
         reviews: provider.reviewsReceived.map((review) => ({
           id: review.id,
           rating: review.rating,
@@ -358,9 +386,19 @@ class ProviderController {
         })),
       };
 
+      const formattedRentals = rentals.map((r) => ({
+        id: r.id,
+        title: r.title,
+        condition: r.condition,
+        rentalPrice: Number(r.rentalPrice || 0),
+        rentalPeriod: r.rentalPeriod,
+        itemType: r.itemType,
+        imageUrl: r.images?.[0]?.imageUrl || null,
+      }));
+
       return res.status(200).json({
         status: 'success',
-        data: { provider: publicProvider, products },
+        data: { provider: publicProvider, products, rentals: formattedRentals },
       });
     } catch (error) {
       return res.status(500).json({
