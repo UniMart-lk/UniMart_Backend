@@ -1,4 +1,12 @@
 import { listMarketplaceReports, reviewReport } from '../controllers/marketplaceReports.controller.js';
+import {
+  bulkDeleteAdminRentalListings,
+  bulkUpdateAdminRentalListingStatus,
+  getAdminRentalListingById,
+  listAdminRentalListings,
+  reviewAdminRentalReport,
+  updateAdminRentalListingStatus,
+} from '../controllers/adminRentalListings.controller.js';
 import reviewController from '../controllers/review.controller.js';
 import { dashboard, dashboardDetails } from '../controllers/dashboard.controller.js';
 import { Router } from 'express';
@@ -30,6 +38,14 @@ router.get('/marketplace-listings/:id', requireAdmin, (req, res) =>
 router.delete('/marketplace-listings', requireAdmin, (req, res) =>
   adminController.bulkDeleteMarketplaceListings(req, res)
 );
+
+// Rental listing inspection & management
+router.get('/rental-listings', requireAdmin, listAdminRentalListings);
+router.patch('/rental-listings/bulk-status', requireAdmin, bulkUpdateAdminRentalListingStatus);
+router.get('/rental-listings/:id', requireAdmin, getAdminRentalListingById);
+router.patch('/rental-listings/:id/status', requireAdmin, updateAdminRentalListingStatus);
+router.patch('/rental-listings/:id/reports/:reportId', requireAdmin, reviewAdminRentalReport);
+router.delete('/rental-listings', requireAdmin, bulkDeleteAdminRentalListings);
 
 // Provider management & verification
 router.get('/providers', requireAdmin, (req, res) => adminController.getProviders(req, res));
