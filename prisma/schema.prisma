@@ -80,6 +80,7 @@ enum RentalListingStatus {
   ACTIVE
   INACTIVE
   DEACTIVATED
+  BOOKED
 }
 
 enum AssetStatus {
@@ -184,6 +185,7 @@ model User {
   notifications        Notification[]
   purchasedProducts    MarketplaceProduct[] @relation("MarketplaceBuyer")
   favoriteProducts     MarketplaceFavorite[]
+  favoriteRentals      RentalFavorite[]
   blocksMade           UserBlock[]           @relation("BlockMadeBy")
   blockedBy            UserBlock[]           @relation("BlockedUser")
   rentalChatMutes      RentalChatMute[]
@@ -343,6 +345,19 @@ model ProductImage {
 // RENTAL MARKETPLACE & ASSETS
 // --------------------------------------------------------
 
+model RentalFavorite {
+  userId          Int      @map("user_id")
+  rentalListingId Int      @map("rental_listing_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listing RentalListing @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
+
+  @@id([userId, rentalListingId])
+  @@index([rentalListingId])
+  @@map("rental_favorites")
+}
+
 model RentalListing {
   id           Int                 @id @default(autoincrement())
   providerId   Int                 @map("provider_id")
@@ -366,6 +381,7 @@ model RentalListing {
   equipmentDetail RentalEquipmentDetail?
   bookings        RentalBooking[]
   terms           RentalListingTerms?
+  favorites       RentalFavorite[]
 
   @@index([providerId])
   @@index([categoryId])

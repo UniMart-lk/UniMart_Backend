@@ -1,3 +1,4 @@
+import { uploadEvidence, removeEvidence } from './verificationStorage.service.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import prisma from '../config/prisma.js';
@@ -519,7 +520,7 @@ class AuthService {
    * @param {number} userId
    * @param {object} profileData
    */
-  async updateProfile(userId, profileData) {
+  async updateProfile(userId, profileData, evidence) {
     const {
       fullName,
       contactNumber,
@@ -535,8 +536,6 @@ class AuthService {
       serviceArea,
       description,
       businessName,
-      studentEvidenceUrl,
-      identityEvidenceUrl,
       isProvider,
       providerType,
       badgeType,
@@ -596,97 +595,107 @@ class AuthService {
     const targetUserType = isExternalType ? 'EXTERNAL' : 'STUDENT';
     const targetProviderType = isExternalType ? 'EXTERNAL_PROVIDER' : 'STUDENT_PROVIDER';
 
-    // 1. Update User record (contactNumber, and role)
-    const userUpdateData = {};
-    if (contactNumber) userUpdateData.contactNumber = contactNumber.trim();
-    if (shouldBeProvider && user.role !== 'PROVIDER') userUpdateData.role = 'PROVIDER';
-
-    if (Object.keys(userUpdateData).length > 0) {
-      await prisma.user.update({
-        where: { id: userId },
-        data: userUpdateData,
-      });
+    if (evidence && !shouldBeProvider) {
+      throw Object.assign(new Error('Only providers can submit verification documents.'), { statusCode: 403 });
     }
+    const previousDoc = user.providerProfile?.verificationDocUrl || user.userProfile?.privacySettings?.studentEvidenceUrl || null;
+    const docUrl = evidence ? await uploadEvidence(userId, evidence) : previousDoc;
+    try {
+      await prisma.$transaction(async tx => {
+        // 1. Update User record (contactNumber, and role)
+        const userUpdateData = {};
+        if (contactNumber) userUpdateData.contactNumber = contactNumber.trim();
+        if (shouldBeProvider && user.role !== 'PROVIDER') userUpdateData.role = 'PROVIDER';
 
-    // Store custom student & university metadata in privacySettings Json column
-    const existingSettings =
-      typeof user.userProfile?.privacySettings === 'object' && user.userProfile?.privacySettings !== null
-        ? user.userProfile.privacySettings
-        : {};
+        if (Object.keys(userUpdateData).length > 0) {
+          await tx.user.update({
+            where: { id: userId },
+            data: userUpdateData,
+          });
+        }
 
-    const docUrl = studentEvidenceUrl || identityEvidenceUrl || existingSettings.studentEvidenceUrl || null;
+        // Store custom student & university metadata in privacySettings Json column
+        const existingSettings =
+          typeof user.userProfile?.privacySettings === 'object' && user.userProfile?.privacySettings !== null
+            ? user.userProfile.privacySettings
+            : {};
 
-    const updatedSettings = {
-      ...existingSettings,
-      studentEvidenceUrl: docUrl,
-      department: department || existingSettings.department || null,
-      intakeBatch: intakeBatch || existingSettings.intakeBatch || null,
-      badgeType: badgeType || (shouldBeProvider ? targetProviderType : 'STUDENT'),
-    };
+        const updatedSettings = {
+          ...existingSettings,
+          studentEvidenceUrl: docUrl,
+          department: department || existingSettings.department || null,
+          intakeBatch: intakeBatch || existingSettings.intakeBatch || null,
+          badgeType: badgeType || (shouldBeProvider ? targetProviderType : 'STUDENT'),
+        };
 
-    // 2. Upsert UserProfile in MySQL
-    await prisma.userProfile.upsert({
-      where: { userId },
-      create: {
-        userId,
-        fullName: fullName || user.email.split('@')[0],
-        contactNumber: contactNumber || user.contactNumber || null,
-        userType: targetUserType,
-        university: isExternalType ? null : (university || null),
-        faculty: isExternalType ? null : (faculty || null),
-        universityIdNumber: isExternalType ? null : (studentRegistrationNumber || null),
-        nicNumber: isExternalType ? (nicNumber || null) : null,
-        dateOfBirth: isExternalType ? (parsedDateOfBirth ?? null) : null,
-        profilePictureUrl: profilePictureUrl || null,
-        isCompleted: true,
-        privacySettings: updatedSettings,
-      },
-      update: {
-        fullName: fullName || undefined,
-        contactNumber: contactNumber !== undefined ? contactNumber : undefined,
-        userType: targetUserType,
-        university: isExternalType ? null : (university !== undefined ? university : undefined),
-        faculty: isExternalType ? null : (faculty !== undefined ? faculty : undefined),
-        universityIdNumber: isExternalType ? null : (studentRegistrationNumber !== undefined ? studentRegistrationNumber : undefined),
-        nicNumber: isExternalType ? (nicNumber !== undefined ? nicNumber : undefined) : null,
-        dateOfBirth: isExternalType ? parsedDateOfBirth : null,
-        profilePictureUrl: profilePictureUrl !== undefined ? profilePictureUrl : undefined,
-        isCompleted: true,
-        privacySettings: updatedSettings,
-      },
-    });
+        // 2. Upsert UserProfile in MySQL
+        await tx.userProfile.upsert({
+          where: { userId },
+          create: {
+            userId,
+            fullName: fullName || user.email.split('@')[0],
+            contactNumber: contactNumber || user.contactNumber || null,
+            userType: targetUserType,
+            university: isExternalType ? null : (university || null),
+            faculty: isExternalType ? null : (faculty || null),
+            universityIdNumber: isExternalType ? null : (studentRegistrationNumber || null),
+            nicNumber: isExternalType ? (nicNumber || null) : null,
+            dateOfBirth: isExternalType ? (parsedDateOfBirth ?? null) : null,
+            profilePictureUrl: profilePictureUrl || null,
+            isCompleted: true,
+            privacySettings: updatedSettings,
+          },
+          update: {
+            fullName: fullName || undefined,
+            contactNumber: contactNumber !== undefined ? contactNumber : undefined,
+            userType: targetUserType,
+            university: isExternalType ? null : (university !== undefined ? university : undefined),
+            faculty: isExternalType ? null : (faculty !== undefined ? faculty : undefined),
+            universityIdNumber: isExternalType ? null : (studentRegistrationNumber !== undefined ? studentRegistrationNumber : undefined),
+            nicNumber: isExternalType ? (nicNumber !== undefined ? nicNumber : undefined) : null,
+            dateOfBirth: isExternalType ? parsedDateOfBirth : null,
+            profilePictureUrl: profilePictureUrl !== undefined ? profilePictureUrl : undefined,
+            isCompleted: true,
+            privacySettings: updatedSettings,
+          },
+        });
 
-    // 3. Update ProviderProfile if provider
-    if (shouldBeProvider) {
-      const combinedDescription = [
-        description,
-        serviceArea ? `Service Area: ${serviceArea}` : null,
-        businessName ? `Business Name: ${businessName}` : null,
-      ].filter(Boolean).join('\n');
+        // 3. Update ProviderProfile if provider
+        if (shouldBeProvider) {
+          const combinedDescription = [
+            description,
+            serviceArea ? `Service Area: ${serviceArea}` : null,
+            businessName ? `Business Name: ${businessName}` : null,
+          ].filter(Boolean).join('\n');
 
-      const isAlreadyVerified = user.providerProfile?.verificationStatus === 'VERIFIED';
+          const isAlreadyVerified = !evidence && user.providerProfile?.verificationStatus === 'VERIFIED';
 
-      await prisma.providerProfile.upsert({
-        where: { userId },
-        create: {
-          userId,
-          providerType: targetProviderType,
-          displayName: providerDisplayName || fullName || user.email.split('@')[0],
-          description: combinedDescription || null,
-          verificationDocUrl: docUrl,
-          verificationStatus: 'PENDING',
-          verifiedAt: null,
-        },
-        update: {
-          providerType: targetProviderType,
-          displayName: providerDisplayName || undefined,
-          description: combinedDescription || undefined,
-          verificationDocUrl: docUrl || undefined,
-          verificationStatus: isAlreadyVerified ? 'VERIFIED' : 'PENDING',
-          verifiedAt: isAlreadyVerified ? user.providerProfile.verifiedAt : null,
-          rejectionReason: isAlreadyVerified ? undefined : null,
-        },
+          await tx.providerProfile.upsert({
+            where: { userId },
+            create: {
+              userId,
+              providerType: targetProviderType,
+              displayName: providerDisplayName || fullName || user.email.split('@')[0],
+              description: combinedDescription || null,
+              verificationDocUrl: docUrl,
+              verificationStatus: 'PENDING',
+              verifiedAt: null,
+            },
+            update: {
+              providerType: targetProviderType,
+              displayName: providerDisplayName || undefined,
+              description: combinedDescription || undefined,
+              verificationDocUrl: evidence ? docUrl : undefined,
+              verificationStatus: isAlreadyVerified ? 'VERIFIED' : 'PENDING',
+              verifiedAt: isAlreadyVerified ? user.providerProfile.verifiedAt : null,
+              rejectionReason: isAlreadyVerified ? undefined : null,
+            },
+          });
+        }
       });
+    } catch (error) {
+      if (evidence) await removeEvidence(userId, docUrl).catch(() => console.warn('Verification upload cleanup failed.'));
+      throw error;
     }
 
     // 4. Fetch the refreshed user from database
@@ -723,6 +732,11 @@ class AuthService {
     }
 
     let cleanupWarning = null;
+    if (evidence && previousDoc) {
+      await removeEvidence(userId, previousDoc).catch(() => {
+        cleanupWarning = 'The previous document could not be removed.';
+      });
+    }
     if (
       profilePictureUrl !== undefined &&
       profilePictureUrl !== previousProfilePictureUrl &&

@@ -51,6 +51,7 @@ router.delete('/rental-listings', requireAdmin, bulkDeleteAdminRentalListings);
 router.get('/providers', requireAdmin, (req, res) => adminController.getProviders(req, res));
 router.get('/providers/pending', requireAdmin, (req, res) => adminController.getPendingProviders(req, res));
 router.get('/providers/:id', requireAdmin, (req, res) => adminController.getProviderById(req, res));
+router.get('/providers/:id/verification-document', requireAdmin, (req, res) => adminController.verificationDocument(req, res));
 router.patch('/providers/:id/verify', requireAdmin, (req, res) => adminController.verifyProvider(req, res));
 
 // User account management

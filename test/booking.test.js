@@ -119,10 +119,10 @@ function findListing(client, args) {
   calls.push([`${client}:rentalListing.findUnique`, args]);
   unknown(args, ['where', 'include'], 'listing argument');
   unknown(args.where, ['id'], 'listing filter');
-  unknown(args.include, ['assets', '_count', 'provider'], 'listing include');
+  unknown(args.include, ['assets', '_count', 'provider', 'vehicleDetail', 'equipmentDetail'], 'listing include');
   const row = listings[args.where.id];
   if (!row) return null;
-  const { provider, ...listing } = row;
+  const { provider, vehicleDetail, equipmentDetail, ...listing } = row;
   const out = { ...listing };
   const inc = args.include ?? {};
   if (inc.assets) {
@@ -142,6 +142,15 @@ function findListing(client, args) {
   if (inc.provider) {
     assert.equal(inc.provider, true);
     out.provider = { ...provider };
+  }
+  for (const detailName of ['vehicleDetail', 'equipmentDetail']) {
+    if (!inc[detailName]) continue;
+    unknown(inc[detailName], ['select'], `${detailName} include`);
+    unknown(inc[detailName].select, ['specifications'], `${detailName} select`);
+    out[detailName] = pickSelected(
+      detailName === 'vehicleDetail' ? vehicleDetail : equipmentDetail,
+      inc[detailName].select
+    );
   }
   return out;
 }
