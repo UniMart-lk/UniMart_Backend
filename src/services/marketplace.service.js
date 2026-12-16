@@ -530,6 +530,25 @@ class MarketplaceService {
    * @param {number} userId
    * @returns {Array}
    */
+  async getPurchases(userId) {
+    const items = await prisma.marketplaceProduct.findMany({
+      where: { buyerId: userId, status: 'SOLD' },
+      orderBy: [{ soldAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true, title: true, price: true, soldAt: true,
+        provider: { select: { displayName: true } },
+        images: {
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+          take: 1, select: { imageUrl: true },
+        },
+      },
+    });
+    return items.map(item => ({
+      id: item.id, title: item.title, price: Number(item.price), soldAt: item.soldAt,
+      seller: item.provider?.displayName, image: item.images?.[0]?.imageUrl ?? null,
+    }));
+  }
+
   async getMyListings(userId) {
     const provider = await prisma.providerProfile.findUnique({
       where: { userId },

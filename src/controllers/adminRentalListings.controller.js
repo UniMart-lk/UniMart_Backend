@@ -466,30 +466,25 @@ export async function bulkDeleteAdminRentalListings(req, res) {
         where: { id: { in: ids } },
         select: { id: true, title: true, provider: { select: { userId: true } } },
       });
-      await tx.rentalBooking.deleteMany({ where: { rentalListingId: { in: ids } } });
-      await tx.rentalListing.deleteMany({ where: { id: { in: ids } } });
+      const listingIds = listings.map(item => item.id);
+      await tx.rentalBooking.deleteMany({ where: { rentalListingId: { in: listingIds } } });
+      const deleted = await tx.rentalListing.deleteMany({ where: { id: { in: listingIds } } });
+      if (deleted.count !== listings.length) throw new Error('Rental listings changed. Please retry.');
 
-      const notifications = await Promise.all(
-        listings.map((item) =>
-          tx.notification.create({
-            data: {
-              recipientId: item.provider.userId,
-              type: 'SYSTEM',
-              title: 'Rental listing removed',
-              content: `Your rental listing "${item.title}" was removed by UniMart administration.${
-                note ? `\nReason: ${note}` : ''
-              }`,
-              referenceType: 'ADMIN_NOTICE',
-            },
-          })
-        )
-      );
-      return { count: listings.length, notifications };
-    });
+      const notifications = listings.map(item => ({
+        recipientId: item.provider.userId,
+        type: 'SYSTEM',
+        title: 'Rental listing removed',
+        content: `Your rental listing "${item.title}" was removed by UniMart administration.${note ? '\nReason: ' + note : ''}`,
+        referenceType: 'ADMIN_NOTICE',
+      }));
+      if (notifications.length) await tx.notification.createMany({ data: notifications });
+      return { count: deleted.count, recipients: [...new Set(notifications.map(n => n.recipientId))] };
+    }, { timeout: 20000, maxWait: 5000 });
 
     const io = req.app.get('io');
     if (io) {
-      result.notifications.forEach((n) => io.to(`user:${n.recipientId}`).emit('notification:new', n));
+      result.recipients.forEach(id => io.to(`user:${id}`).emit('notifications:changed'));
     }
 
     return res.status(200).json({

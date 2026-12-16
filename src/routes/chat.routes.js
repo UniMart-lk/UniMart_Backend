@@ -7,6 +7,8 @@ const router = Router();
 
 router.use(authenticate);
 router.get('/', (req, res) => chatController.getConversations(req, res));
+router.post('/booking/:bookingId', (req, res) => chatController.openBookingChat(req, res));
+router.post('/rental/:listingId', (req, res) => chatController.createRentalConversation(req, res));
 router.post('/marketplace/:productId', (req, res) =>
   chatController.createMarketplaceConversation(req, res)
 );

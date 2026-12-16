@@ -91,3 +91,21 @@ test('admins cannot republish an author-withdrawn review', async t => {
   await assert.rejects(service.moderate(2, 'publish', rows[1].updatedAt.toISOString()), { statusCode: 409 });
   assert.equal(rows[1].status, 'REMOVED');
 });
+
+test('rental filters group repeat bookings under the same listing', async t => {
+  const filters = { transactionType: 'RENTAL', rentalListingId: 4 };
+  stub(t, prisma.review, 'count', async ({ where }) => { assert.deepEqual(where, filters); return 2; });
+  stub(t, prisma.review, 'groupBy', async ({ by }) => {
+    assert.deepEqual(by, ['rentalListingId']);
+    return [{ rentalListingId: 4 }];
+  });
+  stub(t, prisma.rentalListing, 'findMany', async () => [{ id: 4, title: 'Bike' }]);
+  stub(t, prisma.review, 'findMany', async ({ where, select }) => {
+    assert.deepEqual(where, filters);
+    assert.ok(select.rentalListingId);
+    return [10, 11].map(transactionId => ({ ...filters, transactionId }));
+  });
+  const result = await service.listForAdmin({ type: 'RENTAL', listingId: '4' });
+  assert.deepEqual(result.listings, [{ id: 4, title: 'Bike' }]);
+  assert.equal(result.reviews.length, 2);
+});
