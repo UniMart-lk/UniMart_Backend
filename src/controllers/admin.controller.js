@@ -1,7 +1,504 @@
 import prisma from '../config/prisma.js';
 import emailService from '../services/email.service.js';
+import {
+  getSystemMonitorSnapshot,
+  updateAlertThresholds,
+  updateMaintenanceState,
+} from '../services/systemMonitor.service.js';
 
 class AdminController {
+  /**
+   * List marketplace products for admin inspection, including non-available statuses.
+   * GET /api/admin/marketplace-listings
+   */
+  async getMarketplaceListings(req, res) {
+    try {
+      const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+      const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 10));
+      const skip = (page - 1) * limit;
+      const { search, status, category, sort } = req.query;
+      const allowedStatuses = ['AVAILABLE', 'SOLD', 'DEACTIVATED', 'REPORTED', 'OPEN_REPORTS', 'PENDING_REVIEW'];
+
+      if (status && !allowedStatuses.includes(String(status).toUpperCase())) {
+        return res.status(400).json({
+          status: 'error',
+          message: `Status must be one of: ${allowedStatuses.join(', ')}.`,
+        });
+      }
+
+      const reportedRecords = await prisma.report.findMany({
+        where: {
+          entityType: 'MARKETPLACE_LISTING',
+          status: { in: ['PENDING', 'UNDER_REVIEW'] },
+        },
+        select: {
+          entityId: true,
+          id: true,
+          reasonType: true,
+          description: true,
+          status: true,
+          createdAt: true,
+          reporter: { select: { id: true, email: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      const reportedListingIds = [...new Set(reportedRecords.map((report) => report.entityId))];
+
+      const where = {};
+      if (status) {
+        const normalizedStatus = String(status).toUpperCase();
+        if (normalizedStatus === 'OPEN_REPORTS') {
+          where.id = { in: reportedListingIds };
+        } else {
+          where.status = normalizedStatus;
+        }
+      }
+      if (category) {
+        where.category = { name: String(category) };
+      }
+      if (search && String(search).trim()) {
+        const term = String(search).trim();
+        where.OR = [
+          { title: { contains: term } },
+          { description: { contains: term } },
+          { provider: { is: { displayName: { contains: term } } } },
+          { provider: { is: { user: { is: { email: { contains: term } } } } } },
+          {
+            provider: {
+              is: {
+                user: {
+                  is: {
+                    userProfile: {
+                      is: { fullName: { contains: term } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        ];
+        // Prefixing an ID with # excludes unrelated numeric matches in listing text.
+        if (/^#?[0-9]+$/.test(term)) {
+          const id = Number(term.replace(/^#/, ''));
+          const matches = id > 0 && id <= 2147483647 ? [{ id }] : [];
+          where.OR = term.startsWith('#') ? matches : [...matches, ...where.OR];
+        }
+      }
+
+      let orderBy = { createdAt: 'desc' };
+      if (sort === 'oldest') orderBy = { createdAt: 'asc' };
+      else if (sort === 'price_asc') orderBy = { price: 'asc' };
+      else if (sort === 'price_desc') orderBy = { price: 'desc' };
+      else if (sort === 'title_asc') orderBy = { title: 'asc' };
+
+      const baseWhere = {};
+      if (category) baseWhere.category = { name: String(category) };
+      if (search && String(search).trim()) {
+        Object.assign(baseWhere, { OR: where.OR });
+      }
+
+      const [listings, total, allCount, availableCount, soldCount, deactivatedCount, pendingCount, reportedCount, openReportCount, categories] =
+        await Promise.all([
+          prisma.marketplaceProduct.findMany({
+            where,
+            skip,
+            take: limit,
+            orderBy,
+            include: {
+              category: { select: { id: true, name: true, slug: true } },
+              images: {
+                select: { id: true, imageUrl: true, isPrimary: true },
+                orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+              },
+              provider: {
+                select: {
+                  id: true,
+                  userId: true,
+                  displayName: true,
+                  description: true,
+                  providerType: true,
+                  verificationStatus: true,
+                  overallRating: true,
+                  totalReviews: true,
+                  createdAt: true,
+                  user: {
+                    select: {
+                      id: true,
+                      email: true,
+                      contactNumber: true,
+                      status: true,
+                      createdAt: true,
+                      userProfile: true,
+                    },
+                  },
+                },
+              },
+              buyer: {
+                select: {
+                  id: true,
+                  email: true,
+                  userProfile: { select: { fullName: true } },
+                },
+              },
+            },
+          }),
+          prisma.marketplaceProduct.count({ where }),
+          prisma.marketplaceProduct.count({ where: baseWhere }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'AVAILABLE' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'SOLD' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'DEACTIVATED' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'PENDING_REVIEW' } }),
+          prisma.marketplaceProduct.count({ where: { ...baseWhere, status: 'REPORTED' } }),
+          reportedListingIds.length
+            ? prisma.marketplaceProduct.count({
+                where: { ...baseWhere, id: { in: reportedListingIds } },
+              })
+            : Promise.resolve(0),
+          prisma.category.findMany({
+            where: { type: 'MARKETPLACE', isActive: true },
+            select: { id: true, name: true },
+            orderBy: { name: 'asc' },
+          }),
+        ]);
+
+      const reportsByListing = new Map();
+      for (const report of reportedRecords) {
+        const reports = reportsByListing.get(report.entityId) || [];
+        reports.push(report);
+        reportsByListing.set(report.entityId, reports);
+      }
+
+      const data = listings.map((listing) => ({
+        ...listing,
+        reports: reportsByListing.get(listing.id) || [],
+      }));
+
+      return res.status(200).json({
+        status: 'success',
+        results: listings.length,
+        total,
+        page,
+        limit,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+        counts: {
+          all: allCount,
+          available: availableCount,
+          sold: soldCount,
+          deactivated: deactivatedCount,
+          reported: reportedCount,
+          pending: pendingCount,
+          openReports: openReportCount,
+        },
+        data: { listings: data, categories },
+      });
+    } catch (error) {
+      console.error('Failed to retrieve admin marketplace listings:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Internal server error while fetching marketplace listings.',
+      });
+    }
+  }
+
+  /**
+   * Fetch a single marketplace listing for admin inspection.
+   * GET /api/admin/marketplace-listings/:id
+   */
+  async getMarketplaceListingById(req, res) {
+    try {
+      const listingId = Number(req.params.id);
+      if (!Number.isInteger(listingId) || listingId < 1) {
+        return res.status(400).json({ status: 'error', message: 'Invalid marketplace listing ID.' });
+      }
+
+      const listing = await prisma.marketplaceProduct.findUnique({
+        where: { id: listingId },
+        include: {
+          category: { select: { id: true, name: true, slug: true } },
+          images: {
+            select: { id: true, imageUrl: true, isPrimary: true },
+            orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+          },
+          provider: {
+            select: {
+              id: true,
+              userId: true,
+              displayName: true,
+              description: true,
+              providerType: true,
+              verificationStatus: true,
+              overallRating: true,
+              totalReviews: true,
+              createdAt: true,
+              user: {
+                select: {
+                  id: true,
+                  email: true,
+                  contactNumber: true,
+                  status: true,
+                  createdAt: true,
+                  userProfile: true,
+                },
+              },
+            },
+          },
+          buyer: {
+            select: {
+              id: true,
+              email: true,
+              userProfile: { select: { fullName: true } },
+            },
+          },
+        },
+      });
+
+      if (!listing) {
+        return res.status(404).json({ status: 'error', message: 'Marketplace listing not found.' });
+      }
+
+      const reports = await prisma.report.findMany({
+        where: { entityType: 'MARKETPLACE_LISTING', entityId: listingId },
+        select: {
+          id: true,
+          reasonType: true,
+          description: true,
+          status: true,
+          createdAt: true,
+          reporter: { select: { id: true, email: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      return res.status(200).json({
+        status: 'success',
+        data: { listing: { ...listing, reports } },
+      });
+    } catch (error) {
+      console.error('Failed to retrieve admin marketplace listing:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Internal server error while fetching marketplace listing.',
+      });
+    }
+  }
+
+  /**
+   * Suspend or reactivate a marketplace listing and notify its provider.
+   * PATCH /api/admin/marketplace-listings/:id/status
+   */
+  async updateMarketplaceListingStatus(req, res) {
+    try {
+      const listingId = Number(req.params.id);
+      if (!Number.isInteger(listingId) || listingId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Invalid marketplace listing ID.',
+        });
+      }
+
+      const status = String(req.body?.status || '').toUpperCase();
+      if (!['AVAILABLE', 'DEACTIVATED'].includes(status)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Status must be AVAILABLE or DEACTIVATED.',
+        });
+      }
+
+      const rawNote = req.body?.note;
+      if (rawNote !== undefined && typeof rawNote !== 'string') {
+        return res.status(400).json({
+          status: 'error',
+          message: 'The note must be text.',
+        });
+      }
+      const note = rawNote?.trim() || '';
+      if (note.length > 1000) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'The note must be 1000 characters or fewer.',
+        });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const listing = await tx.marketplaceProduct.findUnique({
+          where: { id: listingId },
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            provider: {
+              select: {
+                userId: true,
+              },
+            },
+          },
+        });
+
+        if (!listing) return null;
+
+        if (
+          (status === 'DEACTIVATED' && !['AVAILABLE', 'PENDING_REVIEW'].includes(listing.status)) ||
+          (status === 'AVAILABLE' && !['DEACTIVATED', 'PENDING_REVIEW'].includes(listing.status))
+        ) {
+          return { invalidTransition: true, currentStatus: listing.status };
+        }
+
+        const updatedListing = await tx.marketplaceProduct.update({
+          where: { id: listingId, status: listing.status },
+          data: { status },
+        });
+
+        const actionText = status === 'DEACTIVATED' ? 'suspended' : 'reactivated';
+        const content = `Your marketplace listing "${listing.title}" was ${actionText} by UniMart administration.${
+          note ? `\nReason: ${note}` : ''
+        }`;
+        const notification = await tx.notification.create({
+          data: {
+            recipientId: listing.provider.userId,
+            type: 'SYSTEM',
+            title: status === 'DEACTIVATED'
+              ? 'Marketplace listing suspended'
+              : 'Marketplace listing reactivated',
+            content,
+            referenceType: 'MARKETPLACE',
+            referenceId: listing.id,
+          },
+        });
+
+        return { listing: updatedListing, notification };
+      });
+
+      if (!result) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Marketplace listing not found.',
+        });
+      }
+      if (result.invalidTransition) {
+        return res.status(409).json({
+          status: 'error',
+          message: `Cannot change listing from ${result.currentStatus} to ${status}.`,
+        });
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        io.to(`user:${result.notification.recipientId}`).emit(
+          'notification:new',
+          result.notification
+        );
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        message: `Marketplace listing ${status === 'DEACTIVATED' ? 'suspended' : 'reactivated'} and provider notified.`,
+        data: { listing: result.listing },
+      });
+    } catch (error) {
+      console.error('Failed to update admin marketplace listing status:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Internal server error while updating marketplace listing.',
+      });
+    }
+  }
+
+  /**
+   * Permanently delete selected marketplace listings and notify each provider.
+   * DELETE /api/admin/marketplace-listings
+   */
+  async bulkDeleteMarketplaceListings(req, res) {
+    try {
+      const rawIds = req.body?.ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Select between 1 and 100 marketplace listings to delete.',
+        });
+      }
+
+      const ids = [...new Set(rawIds.map(Number))];
+      if (ids.some((id) => !Number.isInteger(id) || id < 1)) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Listing IDs must be positive whole numbers.',
+        });
+      }
+
+      const rawNote = req.body.note;
+      if (rawNote !== undefined && typeof rawNote !== 'string') {
+        return res.status(400).json({
+          status: 'error',
+          message: 'The note must be text.',
+        });
+      }
+      const note = rawNote?.trim() || '';
+      if (note.length > 1000) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'The note must be 1000 characters or fewer.',
+        });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        const listings = await tx.marketplaceProduct.findMany({
+          where: { id: { in: ids } },
+          select: {
+            id: true,
+            title: true,
+            provider: { select: { userId: true } },
+          },
+        });
+        if (listings.length !== ids.length) return null;
+
+        await tx.marketplaceProduct.deleteMany({ where: { id: { in: ids } } });
+        const notifications = await Promise.all(
+          listings.map((listing) =>
+            tx.notification.create({
+              data: {
+                recipientId: listing.provider.userId,
+                type: 'SYSTEM',
+                title: 'Marketplace listing removed',
+                content: `Your marketplace listing "${listing.title}" was removed by UniMart administration.${
+                  note ? `\nReason: ${note}` : ''
+                }`,
+                referenceType: 'ADMIN_NOTICE',
+              },
+            })
+          )
+        );
+
+        return { listings, notifications };
+      });
+
+      if (!result) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'One or more selected marketplace listings no longer exist. Refresh and try again.',
+        });
+      }
+
+      const io = req.app.get('io');
+      if (io) {
+        result.notifications.forEach((notification) => {
+          io.to(`user:${notification.recipientId}`).emit('notification:new', notification);
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        message: `${result.listings.length} marketplace listing(s) deleted and provider(s) notified.`,
+        data: { deletedCount: result.listings.length },
+      });
+    } catch (error) {
+      console.error('Failed to bulk delete admin marketplace listings:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Internal server error while deleting marketplace listings.',
+      });
+    }
+  }
+
   /**
    * List all platform providers with pagination, filtering, sorting, and counts
    * GET /api/admin/providers
@@ -793,36 +1290,247 @@ class AdminController {
    */
   async getMetrics(req, res) {
     try {
+      const now = new Date();
+      const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+      const thirtyDaysAgo = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
+
       const [
         totalUsers,
+        totalBuyers,
+        newBuyersThisWeek,
         totalStudents,
         totalProviders,
         pendingProviders,
         verifiedProviders,
+        newProvidersThisWeek,
         totalProducts,
+        activeProducts,
         totalRentals,
+        activeRentals,
+        newProductsThisWeek,
+        newRentalsThisWeek,
+        pendingReports,
+        productGroups,
+        rentalGroups,
+        categories,
+        allUsersDates,
+        recentUsers,
+        recentProviders,
+        recentBookings,
+        recentReports,
       ] = await Promise.all([
         prisma.user.count(),
+        prisma.user.count({ where: { role: 'USER' } }),
+        prisma.user.count({ where: { role: 'USER', createdAt: { gte: sevenDaysAgo } } }),
         prisma.userProfile.count({ where: { userType: 'STUDENT' } }),
         prisma.providerProfile.count(),
         prisma.providerProfile.count({ where: { verificationStatus: 'PENDING' } }),
         prisma.providerProfile.count({ where: { verificationStatus: 'VERIFIED' } }),
+        prisma.providerProfile.count({
+          where: { verificationStatus: 'VERIFIED', createdAt: { gte: sevenDaysAgo } },
+        }),
         prisma.marketplaceProduct.count().catch(() => 0),
+        prisma.marketplaceProduct.count({ where: { status: 'AVAILABLE' } }).catch(() => 0),
         prisma.rentalListing.count().catch(() => 0),
+        prisma.rentalListing.count({ where: { status: 'ACTIVE' } }).catch(() => 0),
+        prisma.marketplaceProduct
+          .count({ where: { createdAt: { gte: sevenDaysAgo } } })
+          .catch(() => 0),
+        prisma.rentalListing
+          .count({ where: { createdAt: { gte: sevenDaysAgo } } })
+          .catch(() => 0),
+        prisma.report
+          .count({ where: { status: { in: ['PENDING', 'UNDER_REVIEW'] } } })
+          .catch(() => 0),
+        prisma.marketplaceProduct
+          .groupBy({ by: ['categoryId'], _count: { id: true } })
+          .catch(() => []),
+        prisma.rentalListing
+          .groupBy({ by: ['categoryId'], _count: { id: true } })
+          .catch(() => []),
+        prisma.category
+          .findMany({ select: { id: true, name: true } })
+          .catch(() => []),
+        prisma.user.findMany({
+          where: { role: { not: 'ADMIN' } },
+          select: { createdAt: true },
+          orderBy: { createdAt: 'asc' },
+        }),
+        prisma.user.findMany({
+          where: { role: 'USER' },
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: {
+            id: true,
+            email: true,
+            status: true,
+            createdAt: true,
+            userProfile: { select: { fullName: true } },
+          },
+        }),
+        prisma.providerProfile.findMany({
+          orderBy: { createdAt: 'desc' },
+          take: 5,
+          select: {
+            id: true,
+            displayName: true,
+            verificationStatus: true,
+            createdAt: true,
+            user: {
+              select: {
+                email: true,
+                userProfile: { select: { fullName: true } },
+              },
+            },
+          },
+        }),
+        prisma.rentalBooking
+          .findMany({
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+            select: {
+              id: true,
+              status: true,
+              createdAt: true,
+              user: {
+                select: {
+                  email: true,
+                  userProfile: { select: { fullName: true } },
+                },
+              },
+              rentalListing: { select: { title: true } },
+            },
+          })
+          .catch(() => []),
+        prisma.report
+          .findMany({
+            orderBy: { createdAt: 'desc' },
+            take: 5,
+            select: {
+              id: true,
+              status: true,
+              entityType: true,
+              createdAt: true,
+              reporter: {
+                select: {
+                  email: true,
+                  userProfile: { select: { fullName: true } },
+                },
+              },
+            },
+          })
+          .catch(() => []),
       ]);
+
+      // Listings by category breakdown
+      const categoryNameById = new Map(categories.map((c) => [c.id, c.name]));
+      const categoryCountMap = new Map();
+      for (const g of [...productGroups, ...rentalGroups]) {
+        const name = categoryNameById.get(g.categoryId) || 'Other';
+        categoryCountMap.set(name, (categoryCountMap.get(name) || 0) + g._count.id);
+      }
+      const listingsByCategory = [...categoryCountMap.entries()]
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => b.count - a.count);
+
+      // 30-day cumulative user growth (8 evenly-spaced points up to today)
+      const userGrowth = [];
+      const bucketCount = 8;
+      for (let i = 0; i < bucketCount; i++) {
+        const pointDate = new Date(
+          thirtyDaysAgo.getTime() +
+            ((now.getTime() - thirtyDaysAgo.getTime()) * i) / (bucketCount - 1)
+        );
+        const countUpToDate = allUsersDates.filter(
+          (u) => new Date(u.createdAt).getTime() <= pointDate.getTime()
+        ).length;
+        userGrowth.push({
+          date: pointDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+          value: countUpToDate,
+        });
+      }
+
+      // Recent activity feed from live records
+      const formatTime = (dt) =>
+        new Date(dt).toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+        });
+
+      const activityItems = [
+        ...recentUsers.map((u) => ({
+          id: `user-${u.id}`,
+          timestamp: new Date(u.createdAt).getTime(),
+          time: formatTime(u.createdAt),
+          user: u.userProfile?.fullName || u.email,
+          action: 'Registered buyer account',
+          status: u.status === 'ACTIVE' ? 'Published' : 'Pending',
+        })),
+        ...recentProviders.map((p) => ({
+          id: `prov-${p.id}`,
+          timestamp: new Date(p.createdAt).getTime(),
+          time: formatTime(p.createdAt),
+          user: p.user?.userProfile?.fullName || p.displayName || p.user?.email,
+          action:
+            p.verificationStatus === 'VERIFIED'
+              ? 'Verified provider account'
+              : 'Submitted provider verification',
+          status:
+            p.verificationStatus === 'VERIFIED'
+              ? 'Accepted'
+              : p.verificationStatus === 'REJECTED'
+                ? 'Flagged'
+                : 'Pending',
+        })),
+        ...recentBookings.map((b) => ({
+          id: `booking-${b.id}`,
+          timestamp: new Date(b.createdAt).getTime(),
+          time: formatTime(b.createdAt),
+          user: b.user?.userProfile?.fullName || b.user?.email || 'User',
+          action: `Submitted rental request${b.rentalListing?.title ? ` (${b.rentalListing.title})` : ''}`,
+          status:
+            b.status === 'ACCEPTED' || b.status === 'COMPLETED'
+              ? 'Accepted'
+              : b.status === 'REJECTED' || b.status === 'CANCELLED'
+                ? 'Flagged'
+                : 'Pending',
+        })),
+        ...recentReports.map((r) => ({
+          id: `report-${r.id}`,
+          timestamp: new Date(r.createdAt).getTime(),
+          time: formatTime(r.createdAt),
+          user: r.reporter?.userProfile?.fullName || r.reporter?.email || 'User',
+          action: `Reported a ${String(r.entityType || 'listing').toLowerCase().replace(/_/g, ' ')}`,
+          status: r.status === 'RESOLVED' ? 'Accepted' : 'Flagged',
+        })),
+      ]
+        .sort((a, b) => b.timestamp - a.timestamp)
+        .slice(0, 10)
+        .map(({ timestamp: _ts, ...rest }) => rest);
 
       return res.status(200).json({
         status: 'success',
         data: {
           metrics: {
             totalUsers,
+            totalBuyers,
+            newBuyersThisWeek,
             totalStudents,
             totalProviders,
             pendingProviders,
             verifiedProviders,
+            newProvidersThisWeek,
             totalProducts,
+            activeProducts,
             totalRentals,
+            activeRentals,
+            activeListings: activeProducts + activeRentals,
+            newListingsThisWeek: newProductsThisWeek + newRentalsThisWeek,
+            pendingReports,
           },
+          listingsByCategory,
+          userGrowth,
+          recentActivity: activityItems,
           generatedAt: new Date(),
         },
       });
@@ -830,6 +1538,74 @@ class AdminController {
       return res.status(500).json({
         status: 'error',
         message: error.message || 'Internal server error while generating admin metrics.',
+      });
+    }
+  }
+
+  /**
+   * Real-time system health, resource usage, DB/storage/socket stats, and logs
+   * GET /api/admin/system-monitor
+   */
+  async getSystemMonitor(req, res) {
+    try {
+      const rangeMinutes = Math.min(60, Math.max(5, parseInt(req.query.rangeMinutes, 10) || 5));
+      const io = req.app.get('io');
+      const monitor = await getSystemMonitorSnapshot(io, rangeMinutes);
+
+      return res.status(200).json({
+        status: 'success',
+        data: { monitor },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to collect system monitor telemetry.',
+      });
+    }
+  }
+
+  /**
+   * Toggle or schedule maintenance mode
+   * PATCH /api/admin/system-monitor/maintenance
+   */
+  async updateMaintenanceMode(req, res) {
+    try {
+      const { enabled, reason, scheduledStart, scheduledEnd } = req.body || {};
+      const maintenance = updateMaintenanceState({
+        enabled,
+        reason,
+        scheduledStart,
+        scheduledEnd,
+        adminEmail: req.user?.email,
+      });
+
+      return res.status(200).json({
+        status: 'success',
+        data: { maintenance },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to update maintenance mode.',
+      });
+    }
+  }
+
+  /**
+   * Update system monitor alert thresholds
+   * PATCH /api/admin/system-monitor/thresholds
+   */
+  async updateSystemThresholds(req, res) {
+    try {
+      const alertThresholds = updateAlertThresholds(req.body || {}, req.user?.email);
+      return res.status(200).json({
+        status: 'success',
+        data: { alertThresholds },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to update alert thresholds.',
       });
     }
   }

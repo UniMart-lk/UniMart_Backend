@@ -283,13 +283,25 @@ export function validateSearchQuery(query = {}, now = new Date()) {
 
 // ---------- database query ----------
 
-// An asset that can be rented: status AVAILABLE and, for a requested period, no PENDING/ACCEPTED booking overlapping it.
+// A provider blackout period overlapping the requested period (half-open, like bookings and rentalBlackout.service.js)
+function overlappingBlackoutWhere(dateRange) {
+  return {
+    startDate: { lt: dateRange.endDate },
+    endDate: { gt: dateRange.startDate },
+  };
+}
+
+// An asset that can be rented: status AVAILABLE and, for a requested period, no PENDING/ACCEPTED booking and no
+// provider blackout overlapping it (the availability calendar and booking checks treat blackouts the same way).
 // Overlap is strict (existingStart < requestedEnd AND existingEnd > requestedStart), as in the booking module,
-// so a booking ending exactly when the requested period starts does not conflict.
+// so a booking or blackout ending exactly when the requested period starts does not conflict.
 export function bookableAssetWhere(dateRange) {
   return {
     status: 'AVAILABLE',
-    ...(dateRange && { bookings: { none: blockingBookingWhere(dateRange) } }),
+    ...(dateRange && {
+      bookings: { none: blockingBookingWhere(dateRange) },
+      blackouts: { none: overlappingBlackoutWhere(dateRange) },
+    }),
   };
 }
 
@@ -564,7 +576,7 @@ function toSearchItem(listing, ranked, availabilityBasis) {
     equipment: equipmentDetail ?? null,
     search: {
       score: ranked.score,
-      // REQUESTED_DATES: units free for the whole requested period (bookings checked);
+      // REQUESTED_DATES: units free for the whole requested period (bookings and provider blackouts checked);
       // CURRENT_STATUS: no dates were given, so units whose status is AVAILABLE (bookings not checked)
       availabilityBasis,
       availableAssets: ranked.availableAssets,

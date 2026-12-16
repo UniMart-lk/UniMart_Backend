@@ -12,6 +12,12 @@ import categoryRoutes from './routes/category.routes.js';
 import homeRoutes from './routes/home.routes.js';
 import reviewRoutes from './routes/review.routes.js';
 import bookingRoutes from './routes/booking.routes.js';
+import chatRoutes from './routes/chat.routes.js';
+import notificationRoutes from './routes/notification.routes.js';
+import {
+  maintenanceMiddleware,
+  requestTelemetryMiddleware,
+} from './services/systemMonitor.service.js';
 
 const app = express();
 
@@ -19,6 +25,8 @@ const app = express();
 app.use(compression());
 app.use(cors());
 app.use(express.json());
+app.use(requestTelemetryMiddleware);
+app.use(maintenanceMiddleware);
 
 // Routes
 app.use('/api/auth', authRoutes);
@@ -31,6 +39,8 @@ app.use('/api/marketplace', marketplaceRoutes);
 app.use('/api/home', homeRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/bookings', bookingRoutes);
+app.use('/api/chat', chatRoutes);
+app.use('/api/notifications', notificationRoutes);
 
 // Healthcheck route
 app.get('/api/health', (req, res) => {

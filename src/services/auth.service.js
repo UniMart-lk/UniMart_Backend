@@ -2,6 +2,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import prisma from '../config/prisma.js';
 import emailService from './email.service.js';
+import { removeProfileImage, uploadProfileImage } from './supabaseStorage.service.js';
 
 class AuthService {
   /**
@@ -528,6 +529,7 @@ class AuthService {
       intakeBatch,
       studentRegistrationNumber,
       nicNumber,
+      dateOfBirth,
       profilePictureUrl,
       providerDisplayName,
       serviceArea,
@@ -550,12 +552,18 @@ class AuthService {
       error.statusCode = 404;
       throw error;
     }
+    const previousProfilePictureUrl = user.userProfile?.profilePictureUrl;
 
     const normalizedProvType = String(providerType || '').trim().toLowerCase();
+    const isExplicitProviderType =
+      normalizedProvType === 'student_provider' ||
+      normalizedProvType === 'student provider' ||
+      normalizedProvType === 'external_provider' ||
+      normalizedProvType === 'external provider';
+
     const shouldBeProvider =
       Boolean(isProvider) ||
-      normalizedProvType.includes('student') ||
-      normalizedProvType.includes('external') ||
+      isExplicitProviderType ||
       user.role === 'PROVIDER' ||
       Boolean(user.providerProfile);
 
@@ -568,8 +576,22 @@ class AuthService {
       ? false
       : normalizedProvType.includes('external') ||
         badgeType === 'EXTERNAL_PROVIDER' ||
+        badgeType === 'EXTERNAL' ||
         user.providerProfile?.providerType === 'EXTERNAL_PROVIDER' ||
         user.userProfile?.userType === 'EXTERNAL';
+
+    let parsedDateOfBirth = undefined;
+    if (dateOfBirth === null || dateOfBirth === '') {
+      parsedDateOfBirth = null;
+    } else if (dateOfBirth) {
+      const candidateDob = new Date(`${String(dateOfBirth).slice(0, 10)}T00:00:00Z`);
+      if (Number.isNaN(candidateDob.getTime())) {
+        const error = new Error('Please provide a valid date of birth in YYYY-MM-DD format.');
+        error.statusCode = 400;
+        throw error;
+      }
+      parsedDateOfBirth = candidateDob;
+    }
 
     const targetUserType = isExternalType ? 'EXTERNAL' : 'STUDENT';
     const targetProviderType = isExternalType ? 'EXTERNAL_PROVIDER' : 'STUDENT_PROVIDER';
@@ -614,6 +636,7 @@ class AuthService {
         faculty: isExternalType ? null : (faculty || null),
         universityIdNumber: isExternalType ? null : (studentRegistrationNumber || null),
         nicNumber: isExternalType ? (nicNumber || null) : null,
+        dateOfBirth: isExternalType ? (parsedDateOfBirth ?? null) : null,
         profilePictureUrl: profilePictureUrl || null,
         isCompleted: true,
         privacySettings: updatedSettings,
@@ -626,6 +649,7 @@ class AuthService {
         faculty: isExternalType ? null : (faculty !== undefined ? faculty : undefined),
         universityIdNumber: isExternalType ? null : (studentRegistrationNumber !== undefined ? studentRegistrationNumber : undefined),
         nicNumber: isExternalType ? (nicNumber !== undefined ? nicNumber : undefined) : null,
+        dateOfBirth: isExternalType ? parsedDateOfBirth : null,
         profilePictureUrl: profilePictureUrl !== undefined ? profilePictureUrl : undefined,
         isCompleted: true,
         privacySettings: updatedSettings,
@@ -691,14 +715,74 @@ class AuthService {
         .sendProfileCompletedEmail({
           to: refreshedUser.email,
           fullName: refreshedUser.userProfile?.fullName,
-          accountType: 'Student Buyer',
+          accountType: isExternalType ? 'Buyer' : 'Student Buyer',
         })
         .catch((err) => {
           console.warn('[EmailService] Profile completion email failed:', err.message);
         });
     }
 
-    return { user: userWithoutPassword };
+    let cleanupWarning = null;
+    if (
+      profilePictureUrl !== undefined &&
+      profilePictureUrl !== previousProfilePictureUrl &&
+      previousProfilePictureUrl
+    ) {
+      try {
+        await removeProfileImage(userId, previousProfilePictureUrl);
+      } catch (error) {
+        cleanupWarning = error.message;
+        console.error('Previous profile photo cleanup failed:', error.message);
+      }
+    }
+
+    return { user: userWithoutPassword, cleanupWarning };
+  }
+
+  async updateProfilePhoto(userId, file) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { userProfile: true },
+    });
+
+    if (!user) {
+      const error = new Error('User account not found.');
+      error.statusCode = 404;
+      throw error;
+    }
+
+    const previousProfilePictureUrl = user.userProfile?.profilePictureUrl || null;
+    const imageUrl = await uploadProfileImage(userId, file);
+    try {
+      await prisma.userProfile.upsert({
+        where: { userId },
+        create: {
+          userId,
+          fullName: user.userProfile?.fullName || user.email.split('@')[0],
+          profilePictureUrl: imageUrl,
+        },
+        update: { profilePictureUrl: imageUrl },
+      });
+    } catch (error) {
+      try {
+        await removeProfileImage(userId, imageUrl);
+      } catch (cleanupError) {
+        console.error('New profile photo cleanup failed after database update error:', cleanupError.message);
+      }
+      throw error;
+    }
+
+    let cleanupWarning = null;
+    if (previousProfilePictureUrl && previousProfilePictureUrl !== imageUrl) {
+      try {
+        await removeProfileImage(userId, previousProfilePictureUrl);
+      } catch (error) {
+        cleanupWarning = error.message;
+        console.error('Previous profile photo cleanup failed:', error.message);
+      }
+    }
+
+    return { imageUrl, cleanupWarning };
   }
 }
 

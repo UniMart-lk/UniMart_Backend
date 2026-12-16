@@ -118,6 +118,7 @@ function detailListing(id, overrides = {}) {
       rejectionReason: 'internal admin note',
       overallRating: new Prisma.Decimal('4.50'),
       totalReviews: 12,
+      createdAt: new Date('2025-01-15T00:00:00.000Z'),
       user: { id: 42, email: 'owner@campus.ac.lk', passwordHash: '$2b$10$secret' },
     },
     equipmentDetail: null,
@@ -718,7 +719,7 @@ describe('GET /api/rentals/:id', () => {
       { id: 121, imageUrl: 'https://cdn.unimart.lk/r/12-old.jpg', isPrimary: false },
     ],
     category: { id: 1, name: 'Vehicles', slug: 'vehicles' },
-    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12 },
+    provider: { id: 7, displayName: 'Campus Rides', providerType: 'STUDENT_PROVIDER', verificationStatus: 'VERIFIED', overallRating: 4.5, totalReviews: 12, createdAt: '2025-01-15T00:00:00.000Z' },
     vehicle: {
       vehicleType: 'MOTORCYCLE',
       makeModel: 'Honda Dio',
@@ -745,7 +746,7 @@ describe('GET /api/rentals/:id', () => {
     assert.match(response.headers.get('content-type'), /application\/json/);
     assert.deepEqual(Object.keys(body).sort(), ['data', 'status']);
     assert.equal(body.status, 'success');
-    assert.deepEqual(body.data, expectedDetail);
+    assert.deepEqual(body.data, { ...expectedDetail, securityDeposit: null });
   });
 
   test('queries one ACTIVE listing by id with findFirst', async () => {
@@ -826,7 +827,7 @@ describe('GET /api/rentals/:id', () => {
     for (const secret of ['passwordHash', '$2b$10$secret', 'owner@campus.ac.lk', 'student-id.pdf', 'internal admin note', 'Private profile text', '"userId"', '"providerId"', '"categoryId"', '"rentalListingId"', '"bookings"']) {
       assert.ok(!text.includes(secret), `response contains ${secret}`);
     }
-    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
+    assert.deepEqual(Object.keys(lastQuery.select.provider.select).sort(), ['createdAt', 'displayName', 'id', 'overallRating', 'providerType', 'totalReviews', 'verificationStatus']);
     assert.equal(lastQuery.select.provider.select.user, undefined, 'user account not even selected');
   });
 
@@ -961,6 +962,11 @@ describe('POST /api/rentals', () => {
       },
       equipment: null,
       assets: [{ id: 9000, assetIdentifier: 'Bike 01', status: 'AVAILABLE', notes: null, createdAt: '2026-12-05T09:00:00.000Z' }],
+      // Add Rental form extras: none sent
+      securityDeposit: null,
+      availableFrom: null,
+      availableUntil: null,
+      notices: [],
     });
   });
 
@@ -969,7 +975,8 @@ describe('POST /api/rentals', () => {
     assert.equal(rows.length, 1);
     const { response, body } = await get(`/api/rentals/${created.id}`);
     assert.equal(response.status, 200);
-    assert.deepEqual(body.data, created);
+    const { availableFrom, availableUntil, notices, ...createdListing } = created; // fields only the create response has
+    assert.deepEqual(body.data, createdListing);
   });
 
   test('writes inside one transaction: category check, listing (+ vehicle details), assets, read back', async () => {
@@ -1133,6 +1140,30 @@ describe('POST /api/rentals', () => {
       assert.deepEqual(txLog, ['category.findUnique'], 'stopped before writing anything');
     });
   }
+
+  // A category holds one kind of listing: vehicles in Vehicles, equipment in Event & Camping Equipment
+  const equipmentDetails = { equipmentType: 'CAMPING', specifications: null, pickupLocationName: 'Hostel B' };
+  for (const [label, changes, message] of [
+    ['a VEHICLE listing in the equipment category', { categoryId: 2 },
+      'The "Event & Camping Equipment" category is for EQUIPMENT listings, not VEHICLE listings.'],
+    ['an EQUIPMENT listing in the vehicles category', { itemType: 'EQUIPMENT', categoryId: 1, vehicle: undefined, equipment: equipmentDetails },
+      'The "Vehicles" category is for VEHICLE listings, not EQUIPMENT listings.'],
+  ]) {
+    test(`${label} -> 400, nothing created`, async () => {
+      const { response, body } = await post(withChanges(changes));
+      assert.equal(response.status, 400);
+      assert.deepEqual(body, { status: 'error', message });
+      assertNothingCreated({ transactionStarted: true });
+      assert.deepEqual(txLog, ['category.findUnique'], 'stopped before writing anything');
+    });
+  }
+
+  test('OTHER listings may use either seeded category', async () => {
+    for (const categoryId of [1, 2]) {
+      const { response } = await post(withChanges({ itemType: 'OTHER', vehicle: null, categoryId }));
+      assert.equal(response.status, 201);
+    }
+  });
 
   for (const categoryId of ['1', 0, -1, 1.5, null, 2147483648]) {
     test(`categoryId ${JSON.stringify(categoryId)} -> 400 without querying the database`, async () => {
@@ -2332,7 +2363,8 @@ describe('PATCH /api/rentals/:id', () => {
   });
 
   test('updates every listing field at once, with the category checked in the same transaction', async () => {
-    const { response, body } = await patch(12, {
+    // Listing 14 is EQUIPMENT, so it may use the equipment category (a VEHICLE listing may not; tested below)
+    const { response, body } = await patch(14, {
       title: 'Camping kit',
       description: '  Tent and stove  ',
       condition: 'Like new',
@@ -2527,6 +2559,10 @@ describe('PATCH /api/rentals/:id', () => {
     ['a category that does not exist', 12, { categoryId: 99 }, 'categoryId must refer to an active rental category.'],
     ['a marketplace category', 12, { categoryId: 3 }, 'categoryId must refer to an active rental category.'],
     ['an inactive rental category', 12, { categoryId: 4 }, 'categoryId must refer to an active rental category.'],
+    ['a VEHICLE listing moved to the equipment category', 12, { categoryId: 2 },
+      'The "Event & Camping Equipment" category is for EQUIPMENT listings, not VEHICLE listings.'],
+    ['an EQUIPMENT listing moved to the vehicles category', 14, { categoryId: 1 },
+      'The "Vehicles" category is for VEHICLE listings, not EQUIPMENT listings.'],
   ];
   for (const [name, rentalId, requestBody, message] of inTransaction) {
     test(`400 for ${name}; nothing is updated`, async () => {
@@ -2536,6 +2572,13 @@ describe('PATCH /api/rentals/:id', () => {
       assertNothingUpdated({ transactionStarted: true });
     });
   }
+
+  test('a listing may keep or move to a category of its own kind, and OTHER listings are not restricted', async () => {
+    assert.equal((await patch(12, { categoryId: 1 })).response.status, 200);
+    assert.equal((await patch(14, { categoryId: 2 })).response.status, 200);
+    assert.equal((await patch(15, { categoryId: 2 })).response.status, 200);
+    assert.equal((await patch(15, { categoryId: 1 })).response.status, 200);
+  });
 
   // ---------- missing listing, authentication and ownership ----------
   test('404 when the rental listing does not exist', async () => {

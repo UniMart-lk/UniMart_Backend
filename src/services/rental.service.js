@@ -463,6 +463,8 @@ const rentalDetailSelect = {
       verificationStatus: true,
       overallRating: true,
       totalReviews: true,
+      // "Member since" on the details screen
+      createdAt: true,
     },
   },
   vehicleDetail: {
@@ -488,18 +490,34 @@ const rentalDetailSelect = {
   },
 };
 
+// The listing kind each seeded rental category holds (categories have no item type column).
+// A VEHICLE listing may not sit in the equipment category, nor an EQUIPMENT listing in the vehicles category.
+// OTHER listings and categories not listed here are not restricted (no seeded category is for OTHER listings).
+// The app's listing form uses the same pairs.
+const ITEM_TYPE_BY_CATEGORY_SLUG = { vehicles: 'VEHICLE', equipment: 'EQUIPMENT' };
+
 /**
- * Load a category inside a transaction and check that listings can use it
+ * Load a category inside a transaction and check that a listing of this item type can use it
+ * @param {Object} tx - transaction client
+ * @param {number} categoryId
+ * @param {string} itemType - the listing's item type (VEHICLE, EQUIPMENT or OTHER)
  * @returns {{ id: number }}
- * @throws {RentalValidationError} when it does not exist, is not a RENTAL category or is inactive
+ * @throws {RentalValidationError} when it does not exist, is not a RENTAL category, is inactive,
+ *   or holds the other kind of listing (a VEHICLE listing in the equipment category, or the reverse)
  */
-async function findRentalCategory(tx, categoryId) {
+async function findRentalCategory(tx, categoryId, itemType) {
   const category = await tx.category.findUnique({
     where: { id: categoryId },
-    select: { id: true, type: true, isActive: true },
+    select: { id: true, name: true, slug: true, type: true, isActive: true },
   });
   if (!category || category.type !== 'RENTAL' || !category.isActive) {
     throw new RentalValidationError('categoryId must refer to an active rental category.');
+  }
+  const categoryItemType = ITEM_TYPE_BY_CATEGORY_SLUG[category.slug];
+  if (categoryItemType && itemType !== 'OTHER' && categoryItemType !== itemType) {
+    throw new RentalValidationError(
+      `The "${category.name}" category is for ${categoryItemType} listings, not ${itemType} listings.`
+    );
   }
   return category;
 }
@@ -525,6 +543,9 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
   return listing;
 }
 
+// Bookings that count as a completed or confirmed rental of a listing
+const COUNTED_RENTAL_STATUSES = ['ACCEPTED', 'COMPLETED'];
+
 class RentalService {
   /**
    * Get rental listings owned by the authenticated user
@@ -543,11 +564,36 @@ class RentalService {
 
     const listings = await prisma.rentalListing.findMany({
       where: { providerId: provider.id },
-      select: rentalDetailSelect,
+      select: {
+        ...rentalDetailSelect,
+        // "9 rentals" on the provider's My Rentals screen: accepted and completed bookings
+        _count: { select: { bookings: { where: { status: { in: COUNTED_RENTAL_STATUSES } } } } },
+      },
       orderBy: { createdAt: 'desc' },
     });
 
-    return listings.map(toDetailItem);
+    // Listings rented out right now (an accepted booking covering this moment): "Booked"
+    const now = new Date();
+    const ongoing =
+      listings.length === 0
+        ? []
+        : await prisma.rentalBooking.groupBy({
+            by: ['rentalListingId'],
+            where: {
+              rentalListingId: { in: listings.map((listing) => listing.id) },
+              status: 'ACCEPTED',
+              startDate: { lte: now },
+              endDate: { gt: now },
+            },
+            _count: { _all: true },
+          });
+    const bookedNow = new Set(ongoing.map((row) => row.rentalListingId));
+
+    return listings.map(({ _count, ...listing }) => ({
+      ...toDetailItem(listing),
+      rentalCount: _count?.bookings ?? 0,
+      bookedNow: bookedNow.has(listing.id),
+    }));
   }
 
   /**
@@ -560,7 +606,7 @@ class RentalService {
   async createRental(providerId, input) {
     // One interactive transaction: if any step throws, nothing written in it is kept
     return prisma.$transaction(async (tx) => {
-      const category = await findRentalCategory(tx, input.categoryId);
+      const category = await findRentalCategory(tx, input.categoryId, input.itemType);
 
       const listing = await tx.rentalListing.create({
         data: {
@@ -574,6 +620,10 @@ class RentalService {
           itemType: input.itemType,
           ...(input.vehicle && { vehicleDetail: { create: input.vehicle } }),
           ...(input.equipment && { equipmentDetail: { create: input.equipment } }),
+          // Photos uploaded with the Add Rental form (already checked to be this user's uploads); first is the cover
+          ...(input.images?.length > 0 && {
+            images: { create: input.images.map((imageUrl, index) => ({ imageUrl, isPrimary: index === 0 })) },
+          }),
         },
         select: { id: true },
       });
@@ -581,6 +631,21 @@ class RentalService {
       await tx.rentalAsset.createMany({
         data: input.assets.map((asset) => ({ ...asset, rentalListingId: listing.id })),
       });
+
+      // "Available from - until": block the days outside the range on every unit
+      if (input.availability?.blackouts?.length > 0) {
+        const assets = await tx.rentalAsset.findMany({ where: { rentalListingId: listing.id }, select: { id: true } });
+        await tx.rentalAssetBlackout.createMany({
+          data: assets.flatMap((asset) =>
+            input.availability.blackouts.map(({ startDate, endDate }) => ({
+              rentalAssetId: asset.id,
+              startDate,
+              endDate,
+              reason: input.availability.reason,
+            }))
+          ),
+        });
+      }
 
       const created = await tx.rentalListing.findUnique({
         where: { id: listing.id },
@@ -616,7 +681,7 @@ class RentalService {
       }
 
       if (changes.listing.categoryId !== undefined) {
-        await findRentalCategory(tx, changes.listing.categoryId);
+        await findRentalCategory(tx, changes.listing.categoryId, listing.itemType);
       }
 
       const updated = await tx.rentalListing.update({
@@ -849,6 +914,50 @@ class RentalService {
     });
 
     return listing ? toDetailItem(listing) : null;
+  }
+
+  /**
+   * Published reviews of the provider of an ACTIVE listing, newest first (reviews are left for the provider, not
+   * for one listing). Reviewers are shown by name and student / external type only: no email, id or contact.
+   * @param {number} id - rental listing id
+   * @param {{ limit: number }} options
+   * @returns {Promise<{ total: number, reviews: object[] } | null>} null when the listing is not found or not ACTIVE
+   */
+  async getRentalReviews(id, { limit }) {
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id, status: 'ACTIVE' },
+      select: { providerId: true },
+    });
+    if (!listing) return null;
+
+    const where = { providerId: listing.providerId, status: 'PUBLISHED' };
+    const [total, rows] = await Promise.all([
+      prisma.review.count({ where }),
+      prisma.review.findMany({
+        where,
+        select: {
+          id: true,
+          rating: true,
+          comment: true,
+          transactionType: true,
+          createdAt: true,
+          user: { select: { userProfile: { select: { fullName: true, userType: true } } } },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: limit,
+      }),
+    ]);
+
+    return {
+      total,
+      reviews: rows.map(({ user, ...review }) => ({
+        ...review,
+        reviewer: {
+          name: user?.userProfile?.fullName?.trim() || 'UniMart user',
+          userType: user?.userProfile?.userType ?? null,
+        },
+      })),
+    };
   }
 
   /**

@@ -42,8 +42,8 @@ let rows = [];
 let calls = [];
 let failWith = null;
 
-function asset(id, status = 'AVAILABLE', bookings = []) {
-  return { id, assetIdentifier: `Unit ${id}`, status, notes: null, bookings };
+function asset(id, status = 'AVAILABLE', bookings = [], blackouts = []) {
+  return { id, assetIdentifier: `Unit ${id}`, status, notes: null, bookings, blackouts };
 }
 
 function listing(id, { providerId = 1, categoryId = 1, itemType = 'VEHICLE', price = '1500.00', period = 'DAILY', status = 'ACTIVE', vehicle, equipment, assets }) {
@@ -117,12 +117,20 @@ function bookingMatches(b, w) {
   unknown(w, ['status', 'startDate', 'endDate'], 'booking');
   return (!w.status || cmp(b.status, w.status)) && (!w.startDate || cmp(b.startDate, w.startDate)) && (!w.endDate || cmp(b.endDate, w.endDate));
 }
+function blackoutMatches(b, w) {
+  unknown(w, ['startDate', 'endDate'], 'blackout');
+  return (!w.startDate || cmp(b.startDate, w.startDate)) && (!w.endDate || cmp(b.endDate, w.endDate));
+}
 function assetMatches(a, w = {}) {
-  unknown(w, ['status', 'bookings'], 'asset');
+  unknown(w, ['status', 'bookings', 'blackouts'], 'asset');
   if (w.status !== undefined && a.status !== w.status) return false;
   if (w.bookings) {
     unknown(w.bookings, ['none'], 'asset.bookings');
     if (a.bookings.some((b) => bookingMatches(b, w.bookings.none))) return false;
+  }
+  if (w.blackouts) {
+    unknown(w.blackouts, ['none'], 'asset.blackouts');
+    if (a.blackouts.some((b) => blackoutMatches(b, w.blackouts.none))) return false;
   }
   return true;
 }
@@ -247,6 +255,7 @@ const expect400 = async (params, message) => {
 };
 const range = { startDate: '2030-10-01', endDate: '2030-10-03' };
 const booking = (status, start, end) => ({ status, startDate: D(start), endDate: D(end) });
+const blackout = (start, end) => ({ startDate: D(start), endDate: D(end), reason: 'Servicing' });
 const rowOf = (id) => rows.find((r) => r.id === id);
 const assetOf = (listingId, assetId) => rowOf(listingId).assets.find((a) => a.id === assetId);
 
@@ -481,7 +490,7 @@ describe('GET /api/rentals/search: validation', () => {
 
 // ================= availability =================
 describe('GET /api/rentals/search: date availability (asset level)', () => {
-  test('the database filter matches the booking module: PENDING/ACCEPTED, strict overlap, AVAILABLE assets', async () => {
+  test('the database filter matches the booking module: PENDING/ACCEPTED, strict overlap, AVAILABLE assets, no blackout', async () => {
     await search(range);
     const assetFilter = calls[0].where.OR[0].assets.some;
     assert.deepEqual(assetFilter, {
@@ -493,8 +502,40 @@ describe('GET /api/rentals/search: date availability (asset level)', () => {
           endDate: { gt: D('2030-10-01T00:00:00.000Z') },
         },
       },
+      blackouts: {
+        none: {
+          startDate: { lt: D('2030-10-03T00:00:00.000Z') },
+          endDate: { gt: D('2030-10-01T00:00:00.000Z') },
+        },
+      },
     });
     assert.deepEqual(BLOCKING_BOOKING_STATUSES, ['PENDING', 'ACCEPTED']);
+  });
+
+  test('listing whose only asset is in a provider blackout for the dates is excluded', async () => {
+    assetOf(2, 201).blackouts.push(blackout('2030-10-02T00:00:00Z', '2030-10-05T00:00:00Z'));
+    assert.deepEqual(sortedIds((await search(range)).body), [1, 3, 6]);
+  });
+
+  test('a blackout on one asset leaves the listing with its other free asset', async () => {
+    assetOf(1, 101).blackouts.push(blackout('2030-09-28T00:00:00Z', '2030-10-02T00:00:00Z'));
+    const { body } = await search({ ...range, vehicleType: 'MOTORCYCLE' });
+    assert.deepEqual(ids(body), [1]);
+    assert.equal(body.data.rentals[0].search.availableAssets, 1);
+    assert.equal(body.data.rentals[0].search.totalAssets, 2);
+  });
+
+  test('blackouts touching the requested period only at its edges do not conflict', async () => {
+    // Ends exactly at the requested start / starts exactly at the requested end (half-open periods)
+    assetOf(2, 201).blackouts.push(blackout('2030-09-28T00:00:00Z', '2030-10-01T00:00:00Z'), blackout('2030-10-03T00:00:00Z', '2030-10-06T00:00:00Z'));
+    assert.ok(sortedIds((await search(range)).body).includes(2));
+  });
+
+  test('without dates, blackouts are not checked (current status only)', async () => {
+    assetOf(2, 201).blackouts.push(blackout('2030-10-02T00:00:00Z', '2030-10-05T00:00:00Z'));
+    const { body } = await search({ vehicleType: 'CAR' });
+    assert.deepEqual(ids(body), [2]);
+    assert.equal(calls[0].where.OR[0].assets.some.blackouts, undefined);
   });
 
   test('listing with no conflicting bookings is returned with all its units free', async () => {

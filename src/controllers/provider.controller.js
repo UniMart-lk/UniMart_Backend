@@ -1,5 +1,6 @@
 import prisma from '../config/prisma.js';
 import authService from '../services/auth.service.js';
+import marketplaceService from '../services/marketplace.service.js';
 
 class ProviderController {
   /**
@@ -195,8 +196,11 @@ class ProviderController {
         });
       }
 
-      const [listingsCount, rentalsCount] = await Promise.all([
+      const [listingsCount, soldItemsCount, rentalsCount] = await Promise.all([
         prisma.marketplaceProduct.count({ where: { providerId: provider.id } }),
+        prisma.marketplaceProduct.count({
+          where: { providerId: provider.id, status: 'SOLD' },
+        }),
         prisma.rentalListing.count({ where: { providerId: provider.id } }),
       ]);
 
@@ -251,6 +255,7 @@ class ProviderController {
         status: 'success',
         data: {
           listingsCount,
+          soldItemsCount,
           rentalsCount,
           rating: Number(averageRating.toFixed(1)),
           totalReviews: reviews.length,
@@ -272,8 +277,8 @@ class ProviderController {
    */
   async getProviderById(req, res) {
     try {
-      const providerId = parseInt(req.params.id, 10);
-      if (isNaN(providerId)) {
+      const providerId = Number(req.params.id);
+      if (!Number.isInteger(providerId) || providerId < 1) {
         return res.status(400).json({
           status: 'error',
           message: 'Invalid provider ID.',
@@ -282,16 +287,45 @@ class ProviderController {
 
       const provider = await prisma.providerProfile.findUnique({
         where: { id: providerId },
-        include: {
+        select: {
+          id: true,
+          userId: true,
+          providerType: true,
+          displayName: true,
+          description: true,
+          verificationStatus: true,
+          overallRating: true,
+          totalReviews: true,
+          createdAt: true,
           user: {
             select: {
-              id: true,
               userProfile: {
                 select: {
                   fullName: true,
                   profilePictureUrl: true,
                   university: true,
-                  faculty: true,
+                },
+              },
+            },
+          },
+          reviewsReceived: {
+            where: { status: 'PUBLISHED' },
+            orderBy: { createdAt: 'desc' },
+            take: 50,
+            select: {
+              id: true,
+              rating: true,
+              comment: true,
+              transactionType: true,
+              createdAt: true,
+              user: {
+                select: {
+                  userProfile: {
+                    select: {
+                      fullName: true,
+                      profilePictureUrl: true,
+                    },
+                  },
                 },
               },
             },
@@ -306,9 +340,65 @@ class ProviderController {
         });
       }
 
+      const [products, rentals, bookingsCount] = await Promise.all([
+        marketplaceService.getProviderProducts(providerId),
+        prisma.rentalListing.findMany({
+          where: { providerId, status: 'ACTIVE' },
+          orderBy: { createdAt: 'desc' },
+          take: 20,
+          select: {
+            id: true,
+            title: true,
+            condition: true,
+            rentalPrice: true,
+            rentalPeriod: true,
+            itemType: true,
+            images: {
+              select: { id: true, imageUrl: true, isPrimary: true },
+              orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+              take: 1,
+            },
+          },
+        }),
+        prisma.rentalBooking.count({
+          where: { rentalListing: { providerId } },
+        }),
+      ]);
+
+      const fullName = provider.user.userProfile?.fullName || provider.displayName;
+      const publicProvider = {
+        ...provider,
+        fullName,
+        avatarUrl: provider.user.userProfile?.profilePictureUrl || null,
+        university: provider.user.userProfile?.university || null,
+        rating: Number(provider.overallRating || 0),
+        bookingsCount,
+        listingsCount: products.length,
+        rentalsCount: rentals.length,
+        reviews: provider.reviewsReceived.map((review) => ({
+          id: review.id,
+          rating: review.rating,
+          comment: review.comment || '',
+          transactionType: review.transactionType,
+          createdAt: review.createdAt,
+          reviewerName: review.user.userProfile?.fullName || 'UniMart buyer',
+          reviewerAvatar: review.user.userProfile?.profilePictureUrl || null,
+        })),
+      };
+
+      const formattedRentals = rentals.map((r) => ({
+        id: r.id,
+        title: r.title,
+        condition: r.condition,
+        rentalPrice: Number(r.rentalPrice || 0),
+        rentalPeriod: r.rentalPeriod,
+        itemType: r.itemType,
+        imageUrl: r.images?.[0]?.imageUrl || null,
+      }));
+
       return res.status(200).json({
         status: 'success',
-        data: { provider },
+        data: { provider: publicProvider, products, rentals: formattedRentals },
       });
     } catch (error) {
       return res.status(500).json({

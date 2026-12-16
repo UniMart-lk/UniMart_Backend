@@ -1,12 +1,18 @@
 import dotenv from 'dotenv';
 dotenv.config();
 
+import { createServer } from 'node:http';
 import app from './app.js';
 import prisma from './config/prisma.js';
+import { attachChatSocket } from './socket/chat.socket.js';
 
 const PORT = process.env.PORT || 5000;
 
-const server = app.listen(PORT, () => {
+const server = createServer(app);
+const io = attachChatSocket(server);
+app.set('io', io);
+
+server.listen(PORT, () => {
   console.log(`===============================================`);
   console.log(` UniMart Server is running on port ${PORT}`);
   console.log(`===============================================`);

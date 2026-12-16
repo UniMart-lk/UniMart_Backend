@@ -1,5 +1,6 @@
 import { Prisma } from '@prisma/client';
 import marketplaceService from '../services/marketplace.service.js';
+import { uploadMarketplaceImage } from '../services/supabaseStorage.service.js';
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
@@ -128,6 +129,43 @@ class MarketplaceController {
   }
 
   /**
+   * Record a view from a marketplace product-card click
+   * POST /api/marketplace/:id/view
+   */
+  async recordProductView(req, res) {
+    try {
+      const id = Number(req.params.id);
+
+      if (!Number.isInteger(id) || id < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const result = await marketplaceService.recordProductView(id, req.user?.id || null);
+
+      if (!result) {
+        return res.status(404).json({
+          status: 'error',
+          message: `Product with ID ${id} was not found.`,
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: result,
+      });
+    } catch (error) {
+      console.error('Failed to record marketplace product view:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to record product view.',
+      });
+    }
+  }
+
+  /**
    * Handle product listing creation
    * POST /api/marketplace
    */
@@ -158,6 +196,80 @@ class MarketplaceController {
   }
 
   /**
+   * Edit an active listing or submit suspended changes for review.
+   * PATCH /api/marketplace/:id
+   */
+  async updateProductDetails(req, res) {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Invalid marketplace listing ID.',
+      });
+    }
+
+    const userId = req.user?.id;
+    if (!userId) {
+      return res.status(401).json({
+        status: 'error',
+        message: 'You must be logged in to edit a product.',
+      });
+    }
+
+    try {
+      const updatedProduct = await marketplaceService.updateProductDetails(
+        id,
+        userId,
+        req.body || {}
+      );
+
+      return res.status(200).json({
+        status: 'success',
+        message: updatedProduct.status === 'active'
+          ? 'Listing updated.'
+          : 'Suspended listing submitted for admin review.',
+        data: updatedProduct,
+      });
+    } catch (error) {
+      console.error('Failed to update marketplace listing:', error);
+      const statusCode = [400, 403, 404, 409].includes(error.statusCode)
+        ? error.statusCode
+        : 500;
+      return res.status(statusCode).json({
+        status: 'error',
+        message: error.message || 'Failed to update marketplace listing.',
+      });
+    }
+  }
+
+  /**
+   * Upload a product image to Supabase Storage
+   * POST /api/marketplace/images
+   */
+  async uploadProductImage(req, res) {
+    if (!req.file) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Select an image to upload.',
+      });
+    }
+
+    try {
+      const imageUrl = await uploadMarketplaceImage(req.user.id, req.file);
+      return res.status(201).json({
+        status: 'success',
+        data: { imageUrl },
+      });
+    } catch (error) {
+      console.error('Failed to upload marketplace image:', error.message);
+      return res.status(error.statusCode || 502).json({
+        status: 'error',
+        message: error.message || 'Failed to upload image.',
+      });
+    }
+  }
+
+  /**
    * Handle fetching user's own listings
    * GET /api/marketplace/my-listings
    */
@@ -182,6 +294,111 @@ class MarketplaceController {
       return res.status(500).json({
         status: 'error',
         message: 'Failed to retrieve your product listings.',
+      });
+    }
+  }
+
+  /**
+   * Handle fetching authenticated user's favorite products
+   * GET /api/marketplace/favorites
+   */
+  async getMyFavorites(req, res) {
+    try {
+      const favorites = await marketplaceService.getMyFavorites(req.user.id);
+      return res.status(200).json({ status: 'success', data: favorites });
+    } catch (error) {
+      console.error('Failed to retrieve user favorites:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to retrieve your favorite products.',
+      });
+    }
+  }
+
+  /**
+   * Handle checking whether the authenticated user favorited a product
+   * GET /api/marketplace/favorites/:id
+   */
+  async getFavoriteStatus(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const isFavorite = await marketplaceService.isFavorite(req.user.id, productId);
+      return res.status(200).json({ status: 'success', data: { isFavorite } });
+    } catch (error) {
+      console.error('Failed to check favorite status:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to check favorite status.',
+      });
+    }
+  }
+
+  /**
+   * Handle adding a product to the authenticated user's favorites
+   * POST /api/marketplace/favorites/:id
+   */
+  async addFavorite(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      const added = await marketplaceService.addFavorite(req.user.id, productId);
+      if (!added) {
+        return res.status(404).json({
+          status: 'error',
+          message: 'Product not found.',
+        });
+      }
+
+      return res.status(200).json({
+        status: 'success',
+        data: { isFavorite: true },
+      });
+    } catch (error) {
+      console.error('Failed to add favorite:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to add product to favorites.',
+      });
+    }
+  }
+
+  /**
+   * Handle removing a product from the authenticated user's favorites
+   * DELETE /api/marketplace/favorites/:id
+   */
+  async removeFavorite(req, res) {
+    try {
+      const productId = Number(req.params.id);
+      if (!Number.isInteger(productId) || productId < 1) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Product ID must be a valid positive integer.',
+        });
+      }
+
+      await marketplaceService.removeFavorite(req.user.id, productId);
+      return res.status(200).json({
+        status: 'success',
+        data: { isFavorite: false },
+      });
+    } catch (error) {
+      console.error('Failed to remove favorite:', error);
+      return res.status(500).json({
+        status: 'error',
+        message: 'Failed to remove product from favorites.',
       });
     }
   }
@@ -235,11 +452,16 @@ class MarketplaceController {
       }
 
       const updated = await marketplaceService.updateProductStatus(id, userId, status, buyerId);
+      const { reviewNotification, ...product } = updated;
+      const io = req.app.get('io');
+      if (reviewNotification && io) {
+        io.to(`user:${reviewNotification.recipientId}`).emit('notification:new', reviewNotification);
+      }
 
       return res.status(200).json({
         status: 'success',
         message: 'Product status updated successfully.',
-        data: updated,
+        data: product,
       });
     } catch (error) {
       console.error('Failed to update product status:', error);

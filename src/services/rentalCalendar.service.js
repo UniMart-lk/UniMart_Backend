@@ -271,6 +271,40 @@ class RentalCalendarService {
         .sort((a, b) => a.startDate.localeCompare(b.startDate) || a.id - b.id),
     };
   }
+
+  /**
+   * Monthly availability of an ACTIVE listing for renters (no sign-in), shown on the rental details screen.
+   * Same day computation as the owner's calendar, but only how many units are free each day: no unit names, no
+   * booking or blackout periods and no reasons, so nothing about other renters or the provider's plans is revealed.
+   * @param {{ rentalId: number, month: number, year: number, timeZone: string }} request
+   * @throws {RentalNotFoundError} when the listing does not exist or is not ACTIVE
+   */
+  async getPublicAvailability({ rentalId, month, year, timeZone }) {
+    const { days, start, end } = monthDays(year, month, timeZone);
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id: rentalId, status: 'ACTIVE' },
+      select: calendarSelect(start, end),
+    });
+    if (!listing) {
+      throw new RentalNotFoundError(`Rental with ID ${rentalId} was not found.`);
+    }
+
+    return {
+      listingId: listing.id,
+      month,
+      year,
+      timeZone,
+      monthStart: new Date(start).toISOString(),
+      monthEnd: new Date(end).toISOString(),
+      totalAssets: listing.assets.length > 0 ? listing.assets.length : 1,
+      days: buildCalendarDays(listing, days).map((day) => ({
+        date: day.date,
+        available: day.availableAssets > 0,
+        availableAssets: day.availableAssets,
+        totalAssets: day.totalAssets,
+      })),
+    };
+  }
 }
 
 export default new RentalCalendarService();

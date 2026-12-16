@@ -22,6 +22,22 @@ const reverseConditionMap = {
   used: 'USED',
 };
 
+async function activeMarketplaceCategory(db, name) {
+  const category = await db.category.findFirst({
+    where: { type: 'MARKETPLACE', name, isActive: true },
+  });
+  if (!category) {
+    throw marketplaceServiceError('This category is unavailable. Select an active marketplace category.', 400);
+  }
+  return category;
+}
+
+function marketplaceServiceError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
 // Selection of fields for product feed and listings
 const marketplaceProductSelect = {
   id: true,
@@ -39,6 +55,7 @@ const marketplaceProductSelect = {
   viewsCount: true,
   inquiriesCount: true,
   createdAt: true,
+  updatedAt: true,
   category: {
     select: {
       id: true,
@@ -220,7 +237,6 @@ class MarketplaceService {
 
   /**
    * Get single marketplace product by ID
-   * Increments views count asynchronously
    * @param {number} id
    * @returns {Object|null}
    */
@@ -232,15 +248,40 @@ class MarketplaceService {
 
     if (!product) return null;
 
-    // Increment views count non-blocking
-    prisma.marketplaceProduct
-      .update({
-        where: { id },
-        data: { viewsCount: { increment: 1 } },
-      })
-      .catch((err) => console.error('Error incrementing view count:', err.message));
-
     return toDetailedProduct(product);
+  }
+
+  /**
+   * Record a marketplace card click, excluding the listing owner's own views.
+   * @param {number} id
+   * @param {number|null} viewerId
+   * @returns {Object|null}
+   */
+  async recordProductView(id, viewerId = null) {
+    const product = await prisma.marketplaceProduct.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        viewsCount: true,
+        provider: {
+          select: { userId: true },
+        },
+      },
+    });
+
+    if (!product) return null;
+
+    if (viewerId && product.provider.userId === viewerId) {
+      return { counted: false, viewsCount: product.viewsCount };
+    }
+
+    const updatedProduct = await prisma.marketplaceProduct.update({
+      where: { id },
+      data: { viewsCount: { increment: 1 } },
+      select: { viewsCount: true },
+    });
+
+    return { counted: true, viewsCount: updatedProduct.viewsCount };
   }
 
   /**
@@ -269,6 +310,8 @@ class MarketplaceService {
       throw new Error('Title, price, category, condition, and location are required.');
     }
 
+    const categoryRecord = await activeMarketplaceCategory(prisma, category);
+
     // Ensure user has a provider profile
     let provider = await prisma.providerProfile.findUnique({
       where: { userId },
@@ -293,27 +336,6 @@ class MarketplaceService {
           verificationStatus: 'VERIFIED',
           overallRating: 5.0,
           totalReviews: 1,
-        },
-      });
-    }
-
-    // Find or create category
-    let categoryRecord = await prisma.category.findFirst({
-      where: {
-        OR: [
-          { name: { equals: category } },
-          { slug: { equals: category.toLowerCase().replace(/\s+/g, '-') } },
-        ],
-      },
-    });
-
-    if (!categoryRecord) {
-      categoryRecord = await prisma.category.create({
-        data: {
-          name: category,
-          slug: category.toLowerCase().replace(/\s+/g, '-'),
-          type: 'MARKETPLACE',
-          description: `${category} items`,
         },
       });
     }
@@ -362,6 +384,148 @@ class MarketplaceService {
   }
 
   /**
+   * Update an owned listing in place, submitting suspended edits for review.
+   * @param {number} id
+   * @param {number} userId
+   * @param {Object} data
+   * @returns {Object}
+   */
+  async updateProductDetails(id, userId, data = {}) {
+    const title = typeof data.title === 'string' ? data.title.trim() : '';
+    const description = typeof data.description === 'string' ? data.description.trim() : '';
+    const location = typeof data.location === 'string' ? data.location.trim() : '';
+    const category = typeof data.category === 'string' ? data.category.trim() : '';
+    const condition = typeof data.condition === 'string' ? data.condition.trim() : '';
+    const price = Number(data.price);
+    const photos = Array.isArray(data.photos)
+      ? data.photos.map((photo) => (typeof photo === 'string' ? photo.trim() : ''))
+      : [];
+
+    if (
+      !title ||
+      title.length > 200 ||
+      !location ||
+      location.length > 200 ||
+      !category ||
+      category.length > 100
+    ) {
+      throw marketplaceServiceError(
+        'Title, category, and location are required. Title and location must be 200 characters or fewer, and category must be 100 characters or fewer.',
+        400
+      );
+    }
+    if (!Number.isFinite(price) || price <= 0 || price > 99999999.99) {
+      throw marketplaceServiceError('Enter a valid product price.', 400);
+    }
+    if (
+      !condition ||
+      (!reverseConditionMap[condition] &&
+        !reverseConditionMap[condition.toLowerCase()])
+    ) {
+      throw marketplaceServiceError('Select a valid product condition.', 400);
+    }
+    if (
+      photos.length < 1 ||
+      photos.length > 5 ||
+      photos.some((photo) => !photo || photo.length > 500)
+    ) {
+      throw marketplaceServiceError('Add between 1 and 5 valid product photos.', 400);
+    }
+
+    const mappedCondition =
+      reverseConditionMap[condition] ||
+      reverseConditionMap[condition.toLowerCase()];
+    const detailedAddress =
+      typeof data.detailedAddress === 'string' ? data.detailedAddress.trim() : '';
+    const locationDetails =
+      data.locationDetails &&
+      typeof data.locationDetails === 'object' &&
+      !Array.isArray(data.locationDetails)
+        ? data.locationDetails
+        : {
+            address: detailedAddress
+              ? `${detailedAddress}, ${location}`
+              : `${location}, Campus Area`,
+            mapImage: 'https://images.unsplash.com/photo-1524661135-423995f22d0b?w=800&q=80',
+          };
+
+    return prisma.$transaction(async (tx) => {
+      const listing = await tx.marketplaceProduct.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          providerId: true,
+          status: true,
+          provider: { select: { userId: true } },
+        },
+      });
+
+      if (!listing) {
+        throw marketplaceServiceError('Marketplace listing not found.', 404);
+      }
+      if (listing.provider.userId !== userId) {
+        throw marketplaceServiceError(
+          'You do not have permission to edit this product.',
+          403
+        );
+      }
+      const activeEdit = data.expectedStatus === 'AVAILABLE';
+      const expectedStatus = activeEdit ? 'AVAILABLE' : 'DEACTIVATED';
+      if (listing.status !== expectedStatus) {
+        throw marketplaceServiceError(
+          'Listing status changed. Refresh your listings before editing.',
+          409
+        );
+      }
+
+      const categoryRecord = await activeMarketplaceCategory(tx, category);
+
+      const updateResult = await tx.marketplaceProduct.updateMany({
+        where: {
+          id,
+          providerId: listing.providerId,
+          status: expectedStatus,
+        },
+        data: {
+          categoryId: categoryRecord.id,
+          title,
+          description,
+          price,
+          condition: mappedCondition,
+          location,
+          status: activeEdit ? 'AVAILABLE' : 'PENDING_REVIEW',
+          details: Array.isArray(data.details) ? data.details : [],
+          locationDetails,
+          allowNegotiation: data.allowNegotiation !== false,
+        },
+      });
+
+      if (updateResult.count !== 1) {
+        throw marketplaceServiceError(
+          'The listing changed before your edits could be saved.',
+          409
+        );
+      }
+
+      await tx.productImage.deleteMany({ where: { productId: id } });
+      await tx.productImage.createMany({
+        data: photos.map((imageUrl, index) => ({
+          productId: id,
+          imageUrl,
+          isPrimary: index === 0,
+        })),
+      });
+
+      const updatedListing = await tx.marketplaceProduct.findUnique({
+        where: { id },
+        select: marketplaceProductSelect,
+      });
+
+      return toDetailedProduct(updatedListing);
+    });
+  }
+
+  /**
    * Get products posted by the currently authenticated user
    * @param {number} userId
    * @returns {Array}
@@ -383,11 +547,102 @@ class MarketplaceService {
       orderBy: { createdAt: 'desc' },
     });
 
+    if (!products.length) return [];
+
+    const pendingReports = await prisma.report.findMany({
+      where: {
+        entityType: 'MARKETPLACE_LISTING',
+        entityId: { in: products.map(product => product.id) },
+        status: { in: ['PENDING', 'UNDER_REVIEW'] },
+      },
+      select: { entityId: true },
+    });
+    const pendingIds = new Set(pendingReports.map(report => report.entityId));
+    return products.map(product => ({
+      ...toDetailedProduct(product),
+      hasPendingReport: product.status !== 'REPORTED' && pendingIds.has(product.id),
+    }));
+  }
+
+  async getProviderProducts(providerId) {
+    const products = await prisma.marketplaceProduct.findMany({
+      where: {
+        providerId,
+        status: 'AVAILABLE',
+      },
+      select: marketplaceProductSelect,
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    });
+
     return products.map(toDetailedProduct);
   }
 
   /**
-   * Get candidate buyers for a marketplace listing (chat participants first, then active buyers)
+   * Get products favorited by the authenticated user
+   * @param {number} userId
+   * @returns {Array}
+   */
+  async getMyFavorites(userId) {
+    const favorites = await prisma.marketplaceFavorite.findMany({
+      where: { userId },
+      include: {
+        product: { select: marketplaceProductSelect },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    return favorites.map(({ product }) => toDetailedProduct(product));
+  }
+
+  /**
+   * Check whether a product is favorited by the authenticated user
+   * @param {number} userId
+   * @param {number} productId
+   * @returns {boolean}
+   */
+  async isFavorite(userId, productId) {
+    const favorite = await prisma.marketplaceFavorite.findUnique({
+      where: { userId_productId: { userId, productId } },
+      select: { productId: true },
+    });
+    return Boolean(favorite);
+  }
+
+  /**
+   * Add a product to a user's favorites. Returns false if the product does not exist.
+   * @param {number} userId
+   * @param {number} productId
+   * @returns {boolean}
+   */
+  async addFavorite(userId, productId) {
+    const product = await prisma.marketplaceProduct.findUnique({
+      where: { id: productId },
+      select: { id: true },
+    });
+    if (!product) return false;
+
+    await prisma.marketplaceFavorite.upsert({
+      where: { userId_productId: { userId, productId } },
+      update: {},
+      create: { userId, productId },
+    });
+    return true;
+  }
+
+  /**
+   * Remove a product from a user's favorites
+   * @param {number} userId
+   * @param {number} productId
+   */
+  async removeFavorite(userId, productId) {
+    await prisma.marketplaceFavorite.deleteMany({
+      where: { userId, productId },
+    });
+  }
+
+  /**
+   * Get candidate buyers who have chatted about a marketplace listing
    * @param {number} productId
    * @param {number} userId
    */
@@ -435,31 +690,6 @@ class MarketplaceService {
       }
     }
 
-    const otherUsers = await prisma.user.findMany({
-      where: {
-        id: { notIn: Array.from(seenIds) },
-        status: 'ACTIVE',
-        role: { in: ['USER', 'PROVIDER'] },
-      },
-      select: {
-        id: true,
-        email: true,
-        userProfile: { select: { fullName: true, profilePictureUrl: true } },
-      },
-      take: 20,
-      orderBy: { id: 'desc' },
-    });
-
-    for (const u of otherUsers) {
-      candidates.push({
-        id: u.id,
-        name: u.userProfile?.fullName || u.email?.split('@')[0] || 'Buyer',
-        email: u.email,
-        avatar: u.userProfile?.profilePictureUrl || null,
-        fromChat: false,
-      });
-    }
-
     return candidates;
   }
 
@@ -483,6 +713,11 @@ class MarketplaceService {
     if (product.provider.userId !== userId) {
       throw new Error('You do not have permission to update this product.');
     }
+    if (!['AVAILABLE', 'SOLD'].includes(product.status)) {
+      throw new Error(
+        'This listing was suspended by an administrator and cannot be changed by the provider.'
+      );
+    }
 
     const normalizedStatus =
       status?.toUpperCase() === 'SOLD' ? 'SOLD' : 'AVAILABLE';
@@ -500,11 +735,25 @@ class MarketplaceService {
       if (!buyerExists) {
         throw new Error('Selected buyer does not exist.');
       }
+      const buyerConversation = await prisma.conversation.findFirst({
+        where: {
+          itemType: 'MARKETPLACE',
+          itemId: id,
+          OR: [
+            { participantOneId: userId, participantTwoId: numericBuyerId },
+            { participantOneId: numericBuyerId, participantTwoId: userId },
+          ],
+        },
+        select: { id: true },
+      });
+      if (!buyerConversation) {
+        throw new Error('Selected buyer must have chatted about this listing.');
+      }
       resolvedBuyerId = numericBuyerId;
     }
 
     const updated = await prisma.marketplaceProduct.update({
-      where: { id },
+      where: { id, status: product.status },
       data: {
         status: normalizedStatus,
         buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
@@ -513,9 +762,10 @@ class MarketplaceService {
       select: marketplaceProductSelect,
     });
 
+    let reviewNotification = null;
     if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
-      await prisma.notification
-        .create({
+      try {
+        reviewNotification = await prisma.notification.create({
           data: {
             recipientId: resolvedBuyerId,
             type: 'SYSTEM',
@@ -524,11 +774,16 @@ class MarketplaceService {
             referenceType: 'MARKETPLACE',
             referenceId: product.id,
           },
-        })
-        .catch((err) => console.warn('Notification create warning:', err.message));
+        });
+      } catch (error) {
+        console.warn('Notification create warning:', error.message);
+      }
     }
 
-    return toDetailedProduct(updated);
+    return {
+      ...toDetailedProduct(updated),
+      reviewNotification,
+    };
   }
 
   /**
@@ -598,6 +853,16 @@ function formatRelativeTime(dateInput) {
   if (diffMonths < 12) return `${diffMonths} months ago`;
   const diffYears = Math.floor(diffDays / 365);
   return diffYears === 1 ? '1 year ago' : `${diffYears} years ago`;
+}
+
+export function formatProductUpdateTime(updatedAt, createdAt) {
+  const timestamp = new Date(updatedAt || createdAt).getTime();
+  if (!Number.isFinite(timestamp)) return 'Recently';
+
+  const elapsedMs = Math.max(0, Date.now() - timestamp);
+  const elapsedDays = Math.floor(elapsedMs / (24 * 60 * 60 * 1000));
+  if (elapsedDays === 0) return 'Today';
+  return `${elapsedDays} day${elapsedDays === 1 ? '' : 's'} ago`;
 }
 
 /**
@@ -699,6 +964,8 @@ function toDetailedProduct(product) {
         : 'Jan 2025',
     },
     createdAt: product.createdAt,
+    updatedAt: product.updatedAt,
+    updatedAtText: formatProductUpdateTime(product.updatedAt, product.createdAt),
   };
 }
 
