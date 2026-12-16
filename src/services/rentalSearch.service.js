@@ -382,7 +382,7 @@ function blockingBookingWhere(dateRange) {
 // A listing whose assets all exist but none is AVAILABLE (under maintenance, retired, marked rented) does not match.
 export function buildSearchWhere(options) {
   const where = {
-    status: 'ACTIVE',
+    status: options.dateRange ? 'ACTIVE' : { in: ['ACTIVE', 'BOOKED'] },
     OR: [
       { assets: { some: bookableAssetWhere(options.dateRange) } },
       {
@@ -391,6 +391,8 @@ export function buildSearchWhere(options) {
       },
     ],
   };
+  // Manually booked listings remain visible when browsing without a date range.
+  if (!options.dateRange) where.OR.push({ status: 'BOOKED' });
   const itemType = options.type ?? (options.vehicleType ? 'VEHICLE' : options.equipmentType ? 'EQUIPMENT' : undefined);
   if (itemType) where.itemType = itemType;
   if (options.categoryId !== undefined) where.categoryId = options.categoryId;
@@ -420,6 +422,7 @@ export function buildSearchWhere(options) {
 function candidateSelect(options) {
   return {
     id: true,
+    status: true,
     rentalPrice: true,
     rentalPeriod: true,
     provider: { select: { overallRating: true, totalReviews: true } },
@@ -508,11 +511,10 @@ export function scoreCandidates(candidates, location) {
 
   return candidates.map((c) => {
     const price = Number(c.rentalPrice);
-    // The query only returns listings that can be rented, so a bookable count of 0 means the listing has no asset
-    // records: it is one rentable unit (see buildSearchWhere)
+    const booked = c.status === 'BOOKED';
     const bookableAssets = c._count?.assets ?? 0;
-    const singleUnit = bookableAssets === 0;
-    const availableUnits = singleUnit ? 1 : bookableAssets;
+    const singleUnit = !booked && bookableAssets === 0;
+    const availableUnits = booked ? 0 : singleUnit ? 1 : bookableAssets;
     const { min, max } = priceRange.get(c.rentalPeriod);
     const scores = {
       availability: availabilityScore(availableUnits),
@@ -578,8 +580,8 @@ function toSearchItem(listing, ranked, availabilityBasis) {
       score: ranked.score,
       // REQUESTED_DATES: units free for the whole requested period (bookings and provider blackouts checked);
       // CURRENT_STATUS: no dates were given, so units whose status is AVAILABLE (bookings not checked)
-      availabilityBasis,
-      availableAssets: ranked.availableAssets,
+      availabilityBasis: listing.status === 'BOOKED' ? 'BOOKED' : availabilityBasis,
+      availableAssets: listing.status === 'BOOKED' ? 0 : ranked.availableAssets,
       // A listing without asset records counts as one unit, like in the booking module
       totalAssets: ranked.singleUnit ? 1 : (_count?.assets ?? ranked.availableAssets),
       unitTracking: ranked.singleUnit ? 'LISTING' : 'ASSETS',
@@ -595,8 +597,9 @@ class RentalSearchService {
    * counted by the database; (2) the display fields of the requested page only.
    * @param {object} options - output of validateSearchQuery
    */
-  async searchRentals(options) {
+  async searchRentals(options, favoriteUserId) {
     const where = buildSearchWhere(options);
+    if (favoriteUserId !== undefined) where.favorites = { some: { userId: favoriteUserId } };
     const candidates = await prisma.rentalListing.findMany({
       where,
       select: candidateSelect(options),
@@ -609,7 +612,7 @@ class RentalSearchService {
     let rentals = [];
     if (pageItems.length > 0) {
       const listings = await prisma.rentalListing.findMany({
-        where: { id: { in: pageItems.map((item) => item.id) }, status: 'ACTIVE' },
+        where: { id: { in: pageItems.map((item) => item.id) }, status: where.status },
         select: resultSelect,
       });
       const byId = new Map(listings.map((listing) => [listing.id, listing]));

@@ -47,6 +47,58 @@ function parseRentalIdParam(value) {
 }
 
 class RentalController {
+  async setListingAvailability(req, res) {
+    const id = parseRentalIdParam(req.params.id);
+    const providerId = req.user?.providerProfile?.id;
+    const available = req.body?.available;
+    if (!providerId) return res.status(403).json({ status: 'error', message: 'Provider account required.' });
+    if (id === null || typeof available !== 'boolean') {
+      return res.status(400).json({ status: 'error', message: 'Invalid rental ID or availability.' });
+    }
+    const status = await rentalService.setListingAvailability(providerId, id, available);
+    if (!status) {
+      return res.status(403).json({ status: 'error', message: 'You can only change your own unsuspended rentals.' });
+    }
+    return res.json({ status: 'success', data: { id, status } });
+  }
+
+  async getFavorites(req, res) {
+    const ids = await rentalService.getFavoriteIds(req.user.id);
+    return res.json({ status: 'success', data: { ids } });
+  }
+
+  async setFavorite(req, res, isFavorite) {
+    const id = parseRentalIdParam(req.params.id);
+    if (id === null) return res.status(400).json({ status: 'error', message: 'Invalid rental ID.' });
+    try {
+      await rentalService.setFavorite(req.user.id, id, isFavorite);
+      return res.json({ status: 'success', data: { isFavorite } });
+    } catch (error) {
+      if (error instanceof RentalNotFoundError) {
+        return res.status(404).json({ status: 'error', message: 'Rental unavailable.' });
+      }
+      throw error;
+    }
+  }
+
+  async reportListing(req, res) {
+    const id = parseRentalIdParam(req.params.id);
+    if (id === null) return res.status(400).json({ status: 'error', message: 'Invalid rental ID.' });
+    try {
+      const report = await rentalService.reportListing(id, req.user.id, req.body ?? {});
+      return res.status(201).json({ status: 'success', data: { report } });
+    } catch (error) {
+      const code = error instanceof RentalValidationError ? 400
+        : error instanceof RentalForbiddenError ? 403
+        : error instanceof RentalNotFoundError ? 404
+        : error instanceof RentalConflictError ? 409 : 500;
+      return res.status(code).json({
+        status: 'error',
+        message: code === 500 ? 'Could not submit rental report.' : error.message,
+      });
+    }
+  }
+
   /**
    * Handle fetching authenticated user's rental listings
    * GET /api/rentals/my-listings
@@ -123,10 +175,10 @@ class RentalController {
    * GET /api/rentals/search?startDate&endDate&type&categoryId&vehicleType&equipmentType&minPrice&maxPrice
    *   &minRating&latitude&longitude&sortBy&order&page&limit
    */
-  async searchRentals(req, res) {
+  async searchRentals(req, res, favoriteUserId) {
     try {
       const options = validateSearchQuery(req.query);
-      const result = await rentalSearchService.searchRentals(options);
+      const result = await rentalSearchService.searchRentals(options, favoriteUserId);
 
       return res.status(200).json({
         status: 'success',
@@ -478,9 +530,9 @@ class RentalController {
         });
       }
 
-      const rental = await rentalService.getRentalById(id);
+      const providerId = req.user?.providerProfile?.id;
+      const rental = await rentalService.getRentalById(id, providerId);
 
-      // A rental that is not ACTIVE is reported the same way as one that does not exist
       if (!rental) {
         return res.status(404).json({
           status: 'error',
@@ -488,9 +540,14 @@ class RentalController {
         });
       }
 
+      res.set('Cache-Control', 'private, no-store');
       return res.status(200).json({
         status: 'success',
-        data: { ...rental, securityDeposit: await readSecurityDeposit(rental.id) },
+        data: {
+          ...rental,
+          ...(providerId && rental.provider?.id === providerId ? { isOwner: true } : {}),
+          securityDeposit: await readSecurityDeposit(rental.id),
+        },
       });
     } catch (error) {
       console.error('Failed to load rental:', error);

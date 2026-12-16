@@ -9,7 +9,7 @@ const imageTypes = {
 
 let supabaseClient;
 
-function getStorageClient() {
+export function getStorageClient() {
   const supabaseUrl = process.env.SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const bucketName = process.env.SUPABASE_STORAGE_BUCKET;
@@ -91,24 +91,63 @@ export function rentalImageFolder(userId) {
   return `Rentals/${userId}/`;
 }
 
-export async function uploadRentalImage(userId, file) {
-  const extension = getImageExtension(file);
-  return uploadImage(`${rentalImageFolder(userId)}${randomUUID()}.${extension}`, file);
+// Legacy rental photos can still have their originals under marketplace/.
+function thumbnailPath(original, folder) {
+  const { SUPABASE_URL, SUPABASE_STORAGE_BUCKET } = process.env;
+  if (!SUPABASE_URL || !SUPABASE_STORAGE_BUCKET || typeof original !== 'string') return null;
+  const prefix = new URL(SUPABASE_URL).origin + '/storage/v1/object/public/' + SUPABASE_STORAGE_BUCKET + '/';
+  if (!original.startsWith(prefix)) return null;
+  const match = /^(Rentals|marketplace|profiles)\/(\d+)\/([\w-]+)\.(?:jpe?g|webp|png)$/i.exec(original.slice(prefix.length));
+  if (!match || (match[1] !== folder && !(folder === 'Rentals' && match[1] === 'marketplace'))) return null;
+  return folder + '/' + match[2] + '/thumbnails/' + match[3] + '.jpg';
 }
 
-export async function uploadMarketplaceImage(userId, file) {
+export function thumbnailUrl(original, folder) {
+  const path = thumbnailPath(original, folder);
+  if (!path) return null;
+  return new URL(process.env.SUPABASE_URL).origin + '/storage/v1/object/public/' + process.env.SUPABASE_STORAGE_BUCKET + '/' + path;
+}
+
+export async function uploadThumbnail(original, bytes, folder) {
+  const path = thumbnailPath(original, folder);
+  if (!path) return null;
+  const { default: sharp } = await import('sharp');
+  const [width, height] = folder === 'profiles' ? [160, 160] : [512, 384];
+  const buffer = await sharp(bytes, { limitInputPixels: 64000000 })
+    .rotate()
+    .resize(width, height, { fit: 'cover', withoutEnlargement: true })
+    .flatten({ background: '#ffffff' })
+    .jpeg({ quality: 82 })
+    .toBuffer();
+  return uploadImage(path, { buffer, mimetype: 'image/jpeg' });
+}
+
+async function uploadWithThumbnail(folder, userId, file) {
   const extension = getImageExtension(file);
-  return uploadImage(`marketplace/${userId}/${randomUUID()}.${extension}`, file);
+  const original = await uploadImage(folder + '/' + userId + '/' + randomUUID() + '.' + extension, file);
+  try {
+    await uploadThumbnail(original, file.buffer, folder);
+  } catch (error) {
+    console.warn('Could not generate thumbnail for ' + folder, error.message);
+  }
+  return original;
+}
+
+export function uploadRentalImage(userId, file) {
+  return uploadWithThumbnail('Rentals', userId, file);
+}
+
+export function uploadMarketplaceImage(userId, file) {
+  return uploadWithThumbnail('marketplace', userId, file);
+}
+
+export function uploadProfileImage(userId, file) {
+  return uploadWithThumbnail('profiles', userId, file);
 }
 
 export async function uploadChatImage(userId, conversationId, file) {
   const extension = getImageExtension(file);
   return uploadImage(`chat/${conversationId}/${userId}/${randomUUID()}.${extension}`, file);
-}
-
-export async function uploadProfileImage(userId, file) {
-  const extension = getImageExtension(file);
-  return uploadImage(`profiles/${userId}/${randomUUID()}.${extension}`, file);
 }
 
 export async function removeProfileImage(userId, imageUrl) {
@@ -146,7 +185,8 @@ export async function removeProfileImage(userId, imageUrl) {
     return false;
   }
 
-  const { error } = await client.storage.from(bucketName).remove([objectPath]);
+  const preview = thumbnailPath(imageUrl, 'profiles');
+  const { error } = await client.storage.from(bucketName).remove(preview ? [objectPath, preview] : [objectPath]);
   if (error) {
     console.error('Supabase profile image removal failed:', error.message);
     const removalError = new Error('Could not remove the previous profile photo from storage.');

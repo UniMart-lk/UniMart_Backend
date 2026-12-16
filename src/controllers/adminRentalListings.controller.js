@@ -11,7 +11,7 @@ function mapStatusFilterToEnum(status) {
 function enrichListing(listing, reportsByListing = new Map()) {
   const assets = Array.isArray(listing.assets) ? listing.assets : [];
   const totalAssets = assets.length;
-  const availableAssets = assets.filter((a) => a.status === 'AVAILABLE').length;
+  const availableAssets = listing.status === 'BOOKED' ? 0 : assets.filter((a) => a.status === 'AVAILABLE').length;
   const reports = reportsByListing.get(listing.id) || [];
   const openReportsCount = reports.filter((r) =>
     ['PENDING', 'UNDER_REVIEW'].includes(r.status)

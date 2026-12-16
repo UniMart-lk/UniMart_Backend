@@ -117,7 +117,7 @@ async function fakeListingFindFirst(args) {
   if (failWith) throw failWith;
   const { id, status, ...rest } = args.where;
   assert.deepEqual(rest, {}, 'only id and status filters');
-  const row = listings.find((l) => l.id === id && (status === undefined || l.status === status));
+  const row = listings.find((l) => l.id === id && (status === undefined || status.in?.includes(l.status) || l.status === status));
   if (!row) return null;
   return args.select.assets ? selectCalendar(row, args.select) : pickSelect(row, args.select);
 }
