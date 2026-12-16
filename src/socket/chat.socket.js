@@ -31,7 +31,7 @@ export function attachChatSocket(httpServer) {
     try {
       const user = await prisma.user.findUnique({
         where: { id: userId },
-        select: { id: true, status: true },
+        select: { id: true, role: true, status: true },
       });
 
       if (!user || user.status !== 'ACTIVE') {
@@ -39,6 +39,7 @@ export function attachChatSocket(httpServer) {
       }
 
       socket.data.userId = user.id;
+      socket.data.role = user.role;
       return next();
     } catch (error) {
       console.error('Realtime chat authentication failed:', error);
