@@ -197,10 +197,10 @@ describe('GET /api/rentals/:id/availability', () => {
     assert.equal(day(body, '2027-01-21').availableAssets, 2, 'a cancelled booking holds no unit');
   });
 
-  test('only blocking booking statuses and ACTIVE listings are read', async () => {
+  test('only blocking booking statuses and ACTIVE or BOOKED listings are read', async () => {
     await get('/api/rentals/50/availability?month=1&year=2027');
     const { args } = calls.find((c) => c.model === 'rentalListing');
-    assert.deepEqual(args.where, { id: 50, status: 'ACTIVE' });
+    assert.deepEqual(args.where, { id: 50, status: { in: ['ACTIVE', 'BOOKED'] } });
     assert.deepEqual(args.select.assets.select.bookings.where.status.in, BLOCKING_BOOKING_STATUSES);
   });
 

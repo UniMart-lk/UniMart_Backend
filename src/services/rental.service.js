@@ -463,6 +463,7 @@ const rentalDetailSelect = {
       verificationStatus: true,
       overallRating: true,
       totalReviews: true,
+      user: { select: { userProfile: { select: { profilePictureUrl: true } } } },
       // "Member since" on the details screen
       createdAt: true,
     },
@@ -551,7 +552,8 @@ class RentalService {
     const status = available ? 'ACTIVE' : 'BOOKED';
     // Check ownership and moderation state in the same write to avoid racing an admin suspension.
     const result = await prisma.rentalListing.updateMany({
-      where: { id, providerId, status: { in: ['ACTIVE', 'BOOKED', 'INACTIVE'] } },
+      where: { id, providerId, status: { in: ['ACTIVE', 'BOOKED', 'INACTIVE'] },
+        ...(available && { bookings: { none: { status: 'ACCEPTED' } } }) },
       data: { status },
     });
     return result.count ? status : null;

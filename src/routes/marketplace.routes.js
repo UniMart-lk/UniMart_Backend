@@ -9,6 +9,8 @@ const router = Router();
 // Categories route must precede /:id so 'categories' is not parsed as an id
 router.get('/categories', (req, res) => marketplaceController.getCategories(req, res));
 
+router.get('/purchases', authenticate, (req, res) => marketplaceController.getPurchases(req, res));
+
 // My listings route (authenticated) - must precede /:id
 router.get('/my-listings', authenticate, (req, res) => marketplaceController.getMyListings(req, res));
 

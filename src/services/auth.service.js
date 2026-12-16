@@ -584,7 +584,7 @@ class AuthService {
       parsedDateOfBirth = null;
     } else if (dateOfBirth) {
       const candidateDob = new Date(`${String(dateOfBirth).slice(0, 10)}T00:00:00Z`);
-      if (Number.isNaN(candidateDob.getTime())) {
+      if (Number.isNaN(candidateDob.getTime()) || candidateDob >= new Date() || candidateDob.toISOString().slice(0, 10) !== String(dateOfBirth).slice(0, 10)) {
         const error = new Error('Please provide a valid date of birth in YYYY-MM-DD format.');
         error.statusCode = 400;
         throw error;
@@ -640,7 +640,7 @@ class AuthService {
             faculty: isExternalType ? null : (faculty || null),
             universityIdNumber: isExternalType ? null : (studentRegistrationNumber || null),
             nicNumber: isExternalType ? (nicNumber || null) : null,
-            dateOfBirth: isExternalType ? (parsedDateOfBirth ?? null) : null,
+            dateOfBirth: parsedDateOfBirth ?? null,
             profilePictureUrl: profilePictureUrl || null,
             isCompleted: true,
             privacySettings: updatedSettings,
@@ -653,7 +653,7 @@ class AuthService {
             faculty: isExternalType ? null : (faculty !== undefined ? faculty : undefined),
             universityIdNumber: isExternalType ? null : (studentRegistrationNumber !== undefined ? studentRegistrationNumber : undefined),
             nicNumber: isExternalType ? (nicNumber !== undefined ? nicNumber : undefined) : null,
-            dateOfBirth: isExternalType ? parsedDateOfBirth : null,
+            dateOfBirth: parsedDateOfBirth,
             profilePictureUrl: profilePictureUrl !== undefined ? profilePictureUrl : undefined,
             isCompleted: true,
             privacySettings: updatedSettings,

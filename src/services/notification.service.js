@@ -30,6 +30,7 @@ const notificationService = {
       where: {
         id: { in: ids },
         itemType: 'RENTAL',
+        itemId: { gt: 0 },
         OR: [{ participantOneId: userId }, { participantTwoId: userId }],
       },
       select: { id: true, itemId: true },
