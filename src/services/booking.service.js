@@ -359,7 +359,7 @@ class BookingService {
    * Core Concurrency-Safe Booking Creation
    * Executes inside an atomic Prisma transaction to prevent double bookings.
    */
-  async createBookingWithConcurrencyLock({ userId, rentalListingId, startDate, endDate }) {
+  async createBookingWithConcurrencyLock({ userId, rentalListingId, startDate, endDate, selectedAddons }) {
     const start = new Date(startDate);
     const end = new Date(endDate);
 
@@ -385,6 +385,8 @@ class BookingService {
         include: {
           ...bookableAssetsInclude,
           provider: true,
+          vehicleDetail: { select: { specifications: true } },
+          equipmentDetail: { select: { specifications: true } },
         },
       });
 
@@ -460,13 +462,59 @@ class BookingService {
         }
       }
 
-      // 3. Calculate final total price
+      // 3. Calculate final total price (including validated optional add-ons if any)
       const priceInfo = calculateRentalPrice({
         rentalPrice: listing.rentalPrice,
         rentalPeriod: listing.rentalPeriod,
         startDate: start,
         endDate: end,
       });
+
+      const rawSpecs = listing.vehicleDetail?.specifications || listing.equipmentDetail?.specifications || '';
+      let listingMeta = null;
+      if (typeof rawSpecs === 'string' && rawSpecs.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawSpecs);
+          if (parsed && parsed.__unimartRentalMeta === 1) {
+            listingMeta = parsed;
+          }
+        } catch {
+          listingMeta = null;
+        }
+      }
+
+      const rentalDays = Math.max(1, Math.ceil((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+      if (listingMeta) {
+        const minDays = Number.parseInt(listingMeta.minDays, 10);
+        const maxDays = Number.parseInt(listingMeta.maxDays, 10);
+        if (Number.isInteger(minDays) && minDays > 1 && rentalDays < minDays) {
+          throw new BookingValidationError(`Minimum rental duration for this item is ${minDays} days.`);
+        }
+        if (Number.isInteger(maxDays) && maxDays >= 1 && rentalDays > maxDays) {
+          throw new BookingValidationError(`Maximum rental duration for this item is ${maxDays} days.`);
+        }
+      }
+
+      let addonsTotal = 0;
+      if (Array.isArray(selectedAddons) && selectedAddons.length > 0 && listingMeta && Array.isArray(listingMeta.paidAddons)) {
+        for (const reqAddon of selectedAddons) {
+          const qty = Number.parseInt(reqAddon?.quantity, 10);
+          if (!Number.isInteger(qty) || qty <= 0) continue;
+          const matched = listingMeta.paidAddons.find(
+            (a) => (reqAddon.id && a.id === reqAddon.id) || (reqAddon.name && a.name === reqAddon.name)
+          );
+          if (!matched) {
+            throw new BookingValidationError(`Invalid rental add-on selected: ${reqAddon?.name || 'unknown'}.`);
+          }
+          const maxQty = Math.max(1, Number.parseInt(matched.maxQty, 10) || 1);
+          if (qty > maxQty) {
+            throw new BookingValidationError(`Maximum quantity for ${matched.name} is ${maxQty}.`);
+          }
+          addonsTotal += Number(matched.pricePerDay || 0) * qty * rentalDays;
+        }
+      }
+
+      const finalTotalPrice = Number((priceInfo.totalPrice + addonsTotal).toFixed(2));
 
       // 4. Create the booking atomically
       const bookingNumber = generateBookingNumber();
@@ -479,7 +527,7 @@ class BookingService {
           rentalAssetId: assignedAssetId,
           startDate: start,
           endDate: end,
-          totalPrice: priceInfo.totalPrice,
+          totalPrice: finalTotalPrice,
           status: 'PENDING',
         },
         include: bookingInclude,

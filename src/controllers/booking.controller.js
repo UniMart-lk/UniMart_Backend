@@ -53,7 +53,7 @@ class BookingController {
    */
   async createBooking(req, res) {
     try {
-      const { rentalListingId, startDate, endDate } = req.body;
+      const { rentalListingId, startDate, endDate, selectedAddons } = req.body;
 
       if (!rentalListingId || isNaN(Number(rentalListingId))) {
         return res.status(400).json({
@@ -74,6 +74,7 @@ class BookingController {
         rentalListingId: Number(rentalListingId),
         startDate,
         endDate,
+        selectedAddons,
       });
 
       return res.status(201).json({
