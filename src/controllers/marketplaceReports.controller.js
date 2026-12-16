@@ -63,7 +63,7 @@ async function changeReport(req, res, change) {
       await tx.$queryRaw`SELECT id FROM marketplace_products WHERE id = ${id} FOR UPDATE`;
       const product = await tx.marketplaceProduct.findUnique({
         where: { id },
-        select: { id: true, title: true, status: true, provider: { select: { userId: true } } },
+        select: { id: true, title: true, status: true, buyerId: true, provider: { select: { userId: true } } },
       });
       if (!product) reject(404, 'Product not found.');
       const { title, content } = await change(tx, product);
@@ -99,7 +99,8 @@ export function submitReport(req, res) {
     const reporterId = req.user.id;
     const reportedUserId = product.provider.userId;
     if (reporterId === reportedUserId) reject(403, 'You cannot report your own listing.');
-    if (product.status !== 'AVAILABLE') reject(409, 'This listing is no longer active.');
+    const isPurchase = product.status === 'SOLD' && product.buyerId === reporterId;
+    if (!isPurchase && product.status !== 'AVAILABLE') reject(409, 'This listing is no longer active.');
     if (await tx.report.findFirst({ where: { ...openReports(product.id), reporterId } })) {
       reject(409, 'Your report is already awaiting review.');
     }
@@ -111,7 +112,9 @@ export function submitReport(req, res) {
     });
     return {
       title: 'Product reported',
-      content: `Someone reported "${product.title}" for ${reasonType.toLowerCase()}. You can still sell it while an admin reviews the report.`,
+      content: isPurchase
+        ? `The buyer reported "${product.title}" for ${reasonType.toLowerCase()}. An admin will review the report.`
+        : `Someone reported "${product.title}" for ${reasonType.toLowerCase()}. You can still sell it while an admin reviews the report.`,
     };
   });
 }

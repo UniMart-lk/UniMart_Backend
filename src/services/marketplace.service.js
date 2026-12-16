@@ -722,6 +722,10 @@ class MarketplaceService {
     const normalizedStatus =
       status?.toUpperCase() === 'SOLD' ? 'SOLD' : 'AVAILABLE';
 
+    if (normalizedStatus === 'SOLD' && product.status === 'SOLD') {
+      throw new Error('This product has already been sold.');
+    }
+
     let resolvedBuyerId = null;
     if (normalizedStatus === 'SOLD' && buyerId !== undefined && buyerId !== null) {
       const numericBuyerId = Number(buyerId);
@@ -752,20 +756,20 @@ class MarketplaceService {
       resolvedBuyerId = numericBuyerId;
     }
 
-    const updated = await prisma.marketplaceProduct.update({
-      where: { id, status: product.status },
-      data: {
-        status: normalizedStatus,
-        buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
-        soldAt: normalizedStatus === 'SOLD' ? new Date() : null,
-      },
-      select: marketplaceProductSelect,
-    });
+    const { updated, reviewNotification } = await prisma.$transaction(async tx => {
+      const updated = await tx.marketplaceProduct.update({
+        where: { id, status: product.status },
+        data: {
+          status: normalizedStatus,
+          buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
+          soldAt: normalizedStatus === 'SOLD' ? new Date() : null,
+        },
+        select: marketplaceProductSelect,
+      });
 
-    let reviewNotification = null;
-    if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
-      try {
-        reviewNotification = await prisma.notification.create({
+      let reviewNotification = null;
+      if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
+        reviewNotification = await tx.notification.create({
           data: {
             recipientId: resolvedBuyerId,
             type: 'SYSTEM',
@@ -775,10 +779,9 @@ class MarketplaceService {
             referenceId: product.id,
           },
         });
-      } catch (error) {
-        console.warn('Notification create warning:', error.message);
       }
-    }
+      return { updated, reviewNotification };
+    });
 
     return {
       ...toDetailedProduct(updated),
