@@ -1,4 +1,5 @@
 import prisma from '../config/prisma.js';
+import { evidenceLink } from '../services/verificationStorage.service.js';
 import emailService from '../services/email.service.js';
 import {
   getSystemMonitorSnapshot,
@@ -7,6 +8,23 @@ import {
 } from '../services/systemMonitor.service.js';
 
 class AdminController {
+  async verificationDocument(req, res) {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ message: 'Invalid provider ID.' });
+    try {
+      const provider = await prisma.providerProfile.findUnique({
+        where: { id },
+        select: { userId: true, verificationDocUrl: true },
+      });
+      if (!provider) return res.status(404).json({ message: 'Provider not found.' });
+      const url = await evidenceLink(provider.userId, provider.verificationDocUrl, req.query.download === '1');
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({ status: 'success', data: { url } });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ status: 'error', message: 'Unable to open verification document.' });
+    }
+  }
+
   /**
    * List marketplace products for admin inspection, including non-available statuses.
    * GET /api/admin/marketplace-listings

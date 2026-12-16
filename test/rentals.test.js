@@ -70,7 +70,7 @@ async function fakeFindMany(args) {
   if (failWith) throw failWith;
   let result = rows.filter((row) => {
     const where = args.where || {};
-    if (where.status && row.status !== where.status) return false;
+    if (where.status && !where.status.in?.includes(row.status) && row.status !== where.status) return false;
     if (where.id?.lt !== undefined && !(row.id < where.id.lt)) return false;
     return true;
   });
@@ -93,7 +93,7 @@ async function fakeFindFirst(args) {
   lastQuery = args;
   if (failWith) throw failWith;
   const where = args.where || {};
-  const row = rows.find((r) => (where.id === undefined || r.id === where.id) && (where.status === undefined || r.status === where.status));
+  const row = rows.find((r) => (where.id === undefined || r.id === where.id) && (where.status === undefined || where.status.in?.includes(r.status) || r.status === where.status));
   return row ? pick(row, args.select) : null;
 }
 
@@ -473,7 +473,7 @@ describe('GET /api/rentals response', () => {
     rows[43] = listing(44, { status: 'RENTED' });
     const { body } = await get('/api/rentals?limit=3');
     assert.deepEqual(ids(body), [43, 42, 41]);
-    assert.equal(lastQuery.where.status, 'ACTIVE');
+    assert.deepEqual(lastQuery.where.status, { in: ['ACTIVE', 'BOOKED'] });
   });
 
   test('coordinates are finite numbers within range; equipment rentals have vehicle: null', async () => {
@@ -570,11 +570,11 @@ describe('cursor pagination', () => {
     const { response, body } = await get('/api/rentals?limit=5&cursor=30');
     assert.equal(response.status, 200);
     assert.deepEqual(ids(body), [29, 28, 27, 26, 25]);
-    assert.deepEqual(lastQuery.where, { status: 'ACTIVE', id: { lt: 30 } });
+    assert.deepEqual(lastQuery.where, { status: { in: ['ACTIVE', 'BOOKED'] }, id: { lt: 30 } });
     assert.equal(lastQuery.cursor, undefined);
     assert.equal(lastQuery.skip, undefined);
     assert.deepEqual((await get('/api/rentals?limit=5')).body.data.rentals.length, 5);
-    assert.deepEqual(lastQuery.where, { status: 'ACTIVE' }, 'first page has no id filter');
+    assert.deepEqual(lastQuery.where, { status: { in: ['ACTIVE', 'BOOKED'] } }, 'first page has no id filter');
   });
 
   test('cursor past the oldest rental returns an empty last page', async () => {
@@ -751,7 +751,7 @@ describe('GET /api/rentals/:id', () => {
 
   test('queries one ACTIVE listing by id with findFirst', async () => {
     await get('/api/rentals/12');
-    assert.deepEqual(lastQuery.where, { id: 12, status: 'ACTIVE' });
+    assert.deepEqual(lastQuery.where, { id: 12, status: { in: ['ACTIVE', 'BOOKED'] } });
     assert.equal(lastQuery.where.id, 12, 'id passed as a number');
   });
 

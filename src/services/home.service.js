@@ -1,4 +1,5 @@
 import prisma from '../config/prisma.js';
+import { thumbnailUrl } from './supabaseStorage.service.js';
 
 const homeMarketplaceSelect = {
   id: true,
@@ -30,8 +31,6 @@ const homeMarketplaceSelect = {
       displayName: true,
       providerType: true,
       verificationStatus: true,
-      overallRating: true,
-      totalReviews: true,
     },
   },
 };
@@ -86,8 +85,6 @@ const homeRentalSelect = {
       id: true,
       displayName: true,
       providerType: true,
-      overallRating: true,
-      totalReviews: true,
     },
   },
 };
@@ -108,9 +105,8 @@ function formatMarketplaceProduct(product) {
     category: product.category?.name || 'General',
     providerType: product.provider?.providerType === 'EXTERNAL_PROVIDER' ? 'external' : 'student',
     providerName: product.provider?.displayName || 'UniMart Seller',
-    rating: Number(product.provider?.overallRating || 4.8).toFixed(1),
-    reviewsCount: product.provider?.totalReviews || 0,
-    images: allImages.length > 0 ? allImages : ['https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?w=800&q=80'],
+    images: allImages,
+    thumbnailUrl: thumbnailUrl(primaryImage, 'marketplace'),
     primaryImageUrl: primaryImage,
     createdAt: product.createdAt,
   };
@@ -142,17 +138,37 @@ function formatRentalListing(rental) {
     priceFormatted: `Rs. ${numericPrice.toLocaleString()}/${period === 'daily' ? 'day' : period}`,
     itemType: rental.itemType,
     condition: rental.condition,
-    primaryImageUrl: primaryImage || 'https://images.unsplash.com/photo-1558981403-c5f9899a28bc?w=800&q=80',
+    thumbnailUrl: thumbnailUrl(primaryImage, 'Rentals'),
+    primaryImageUrl: primaryImage,
+    images: rental.images.map(image => image.imageUrl),
     location: location,
-    availability: availabilityText,
-    rating: Number(rental.provider?.overallRating || 4.8).toFixed(1),
-    reviewsCount: rental.provider?.totalReviews || 24,
+    availability: rental.status === 'BOOKED' ? 'Booked' : availabilityText,
     providerType: rental.provider?.providerType === 'EXTERNAL_PROVIDER' ? 'external' : 'student',
     providerName: rental.provider?.displayName || 'Campus Provider',
     totalAssets,
     availableAssets,
     createdAt: rental.createdAt,
   };
+}
+
+async function withProviderReviews(listings, format) {
+  if (!listings.length) return [];
+  const providerIds = [...new Set(listings.map(item => item.provider.id))];
+  const stats = await prisma.review.groupBy({
+    by: ['providerId'],
+    where: { providerId: { in: providerIds }, status: 'PUBLISHED' },
+    _avg: { rating: true },
+    _count: { id: true },
+  });
+  const byProvider = new Map(stats.map(row => [row.providerId, row]));
+  return listings.map(item => {
+    const reviews = byProvider.get(item.provider.id);
+    return {
+      ...format(item),
+      rating: (reviews?._avg.rating ?? 0).toFixed(1),
+      reviewsCount: reviews?._count.id ?? 0,
+    };
+  });
 }
 
 class HomeService {
@@ -163,16 +179,16 @@ class HomeService {
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
-    return products.map(formatMarketplaceProduct);
+    return withProviderReviews(products, formatMarketplaceProduct);
   }
   async getFeaturedRentals(limit = 10) {
     const rentals = await prisma.rentalListing.findMany({
-      where: { status: 'ACTIVE' },
+      where: { status: { in: ['ACTIVE', 'BOOKED'] } },
       select: homeRentalSelect,
       orderBy: { createdAt: 'desc' },
       take: limit,
     });
-    return rentals.map(formatRentalListing);
+    return withProviderReviews(rentals, formatRentalListing);
   }
   async getCategories() {
     const categories = await prisma.category.findMany({
@@ -244,6 +260,7 @@ class HomeService {
       fullName: fullName || 'Kasun',
       userType: user.userProfile?.userType || 'STUDENT',
       avatarUrl: user.userProfile?.profilePictureUrl || null,
+      avatarThumbnailUrl: thumbnailUrl(user.userProfile?.profilePictureUrl, 'profiles'),
       isProvider,
       unreadNotifications,
       unreadMessages,

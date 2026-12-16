@@ -1,6 +1,20 @@
 import authService from '../services/auth.service.js';
+import { evidenceLink } from '../services/verificationStorage.service.js';
 
 class AuthController {
+  async verificationDocument(req, res) {
+    try {
+      const reference =
+        req.user.providerProfile?.verificationDocUrl ||
+        req.user.userProfile?.studentEvidenceUrl;
+      const url = await evidenceLink(req.user.id, reference, false);
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({ status: 'success', data: { url } });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ status: 'error', message: 'Could not open your verification document.' });
+    }
+  }
+
   /**
    * Handle user login request
    * POST /api/auth/login
@@ -164,7 +178,7 @@ class AuthController {
   async updateProfile(req, res) {
     try {
       const userId = req.user.id;
-      const result = await authService.updateProfile(userId, req.body);
+      const result = await authService.updateProfile(userId, req.body, req.file);
       return res.status(200).json({
         status: 'success',
         message: 'Profile updated successfully',

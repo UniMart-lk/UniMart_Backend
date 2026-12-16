@@ -1,8 +1,12 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import {
   removeProfileImage,
   uploadProfileImage,
+  uploadMarketplaceImage,
+  uploadRentalImage,
+  thumbnailUrl,
 } from '../src/services/supabaseStorage.service.js';
 
 const originalEnvironment = {
@@ -39,10 +43,14 @@ after(() => {
   }
 });
 
-test('uploads profile photos to a user path and removes the replaced object', async () => {
+function photo() {
+  return sharp({ create: { width: 800, height: 600, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+}
+
+test('uploads profile photos to a user path and removes both replaced objects', async () => {
   requests.length = 0;
   const imageUrl = await uploadProfileImage(28, {
-    buffer: Buffer.from([0xff, 0xd8, 0xff]),
+    buffer: await photo(),
     mimetype: 'image/jpeg',
   });
 
@@ -54,11 +62,32 @@ test('uploads profile photos to a user path and removes the replaced object', as
   assert.ok(uploadRequest?.url.includes('/object/unimart/profiles/28/'));
   assert.ok(deleteRequest?.url.includes('/object/unimart'));
   assert.match(String(deleteRequest?.body), /profiles\/28\//);
+  const preview = thumbnailUrl(imageUrl, 'profiles');
+  assert.equal(requests[1].url, preview.replace('/object/public/', '/object/'));
+  const { width, height } = await sharp(requests[1].body).metadata();
+  assert.deepEqual([width, height], [160, 160]);
+  assert.deepEqual(JSON.parse(deleteRequest.body).prefixes, [imageUrl, preview].map(url => url.split('/unimart/')[1]));
+});
+
+test('marketplace and rental thumbnails match the Home URLs and preserve the originals', async () => {
+  for (const [folder, upload] of [['marketplace', uploadMarketplaceImage], ['Rentals', uploadRentalImage]]) {
+    requests.length = 0;
+    const buffer = await photo();
+    const original = await upload(42, { buffer, mimetype: 'image/jpeg' });
+    assert.equal(requests[0].body, buffer);
+    const preview = thumbnailUrl(original, folder);
+    assert.ok(preview.includes('/' + folder + '/42/thumbnails/'));
+    assert.equal(requests[1].url, preview.replace('/object/public/', '/object/'));
+    const { width, height } = await sharp(requests[1].body).metadata();
+    assert.deepEqual([width, height], [512, 384]);
+    assert.equal(thumbnailUrl(original, 'profiles'), null);
+  }
+  assert.equal(thumbnailUrl('https://images.unsplash.com/photo', 'marketplace'), null);
 });
 
 test('does not remove profile objects owned by another user or other storage paths', async () => {
   const imageUrl = await uploadProfileImage(28, {
-    buffer: Buffer.from([0xff, 0xd8, 0xff]),
+    buffer: await photo(),
     mimetype: 'image/jpeg',
   });
   const requestCount = requests.length;
