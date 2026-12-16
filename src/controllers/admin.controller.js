@@ -1,5 +1,10 @@
 import prisma from '../config/prisma.js';
 import emailService from '../services/email.service.js';
+import {
+  getSystemMonitorSnapshot,
+  updateAlertThresholds,
+  updateMaintenanceState,
+} from '../services/systemMonitor.service.js';
 
 class AdminController {
   /**
@@ -1533,6 +1538,74 @@ class AdminController {
       return res.status(500).json({
         status: 'error',
         message: error.message || 'Internal server error while generating admin metrics.',
+      });
+    }
+  }
+
+  /**
+   * Real-time system health, resource usage, DB/storage/socket stats, and logs
+   * GET /api/admin/system-monitor
+   */
+  async getSystemMonitor(req, res) {
+    try {
+      const rangeMinutes = Math.min(60, Math.max(5, parseInt(req.query.rangeMinutes, 10) || 5));
+      const io = req.app.get('io');
+      const monitor = await getSystemMonitorSnapshot(io, rangeMinutes);
+
+      return res.status(200).json({
+        status: 'success',
+        data: { monitor },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to collect system monitor telemetry.',
+      });
+    }
+  }
+
+  /**
+   * Toggle or schedule maintenance mode
+   * PATCH /api/admin/system-monitor/maintenance
+   */
+  async updateMaintenanceMode(req, res) {
+    try {
+      const { enabled, reason, scheduledStart, scheduledEnd } = req.body || {};
+      const maintenance = updateMaintenanceState({
+        enabled,
+        reason,
+        scheduledStart,
+        scheduledEnd,
+        adminEmail: req.user?.email,
+      });
+
+      return res.status(200).json({
+        status: 'success',
+        data: { maintenance },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to update maintenance mode.',
+      });
+    }
+  }
+
+  /**
+   * Update system monitor alert thresholds
+   * PATCH /api/admin/system-monitor/thresholds
+   */
+  async updateSystemThresholds(req, res) {
+    try {
+      const alertThresholds = updateAlertThresholds(req.body || {}, req.user?.email);
+      return res.status(200).json({
+        status: 'success',
+        data: { alertThresholds },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to update alert thresholds.',
       });
     }
   }
