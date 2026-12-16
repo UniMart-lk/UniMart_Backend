@@ -494,6 +494,10 @@ model RentalBooking {
   totalPrice         Decimal       @map("total_price") @db.Decimal(10, 2)
   status             BookingStatus @default(PENDING)
   cancellationReason String?       @map("cancellation_reason") @db.Text
+  approvedAt         DateTime?     @map("approved_at")
+  reviewedAt         DateTime?     @map("reviewed_at")
+  pickedUpAt         DateTime?     @map("picked_up_at")
+  requestNote        String?       @map("request_note") @db.VarChar(200)
   userDetailsPdfUrl  String?       @map("user_details_pdf_url") @db.VarChar(500)
   createdAt          DateTime      @default(now()) @map("created_at")
   updatedAt          DateTime      @updatedAt @map("updated_at")
@@ -568,7 +572,9 @@ model Review {
   userId          Int             @map("user_id")
   providerId      Int             @map("provider_id")
   transactionType TransactionType @map("transaction_type")
+  /// Product ID for marketplace reviews, booking ID for rental reviews.
   transactionId   Int             @map("transaction_id")
+  rentalListingId Int?            @map("rental_listing_id")
   rating          Int             @db.TinyInt
   comment         String?         @db.Text
   status          ReviewStatus    @default(PUBLISHED)

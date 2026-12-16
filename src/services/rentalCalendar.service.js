@@ -150,6 +150,7 @@ function calendarSelect(monthStart, monthEnd) {
   return {
     id: true,
     providerId: true,
+    status: true,
     assets: {
       select: {
         id: true,
@@ -228,7 +229,7 @@ export function buildCalendarDays(listing, days) {
 class RentalCalendarService {
   /**
    * Monthly availability calendar of a listing for its owner
-   * One query: the listing's owner, its assets, and only the bookings and blackouts touching the month.
+   * Fetch the listing and its periods, plus approvals for booked listings.
    * Days are then computed in memory (no query per day).
    * @param {number} providerId - the authenticated user's provider profile id
    * @param {{ rentalId: number, month: number, year: number, timeZone: string }} request
@@ -248,6 +249,7 @@ class RentalCalendarService {
       throw new RentalForbiddenError('You can only view the calendar of your own rental listings.');
     }
 
+    const calendar = await bookingDays(listing, days);
     const period = (p) => ({ id: p.id, startDate: p.startDate.toISOString(), endDate: p.endDate.toISOString() });
     return {
       listingId: listing.id,
@@ -260,7 +262,7 @@ class RentalCalendarService {
       unitTracking: listing.assets.length > 0 ? 'ASSETS' : 'LISTING',
       totalAssets: listing.assets.length > 0 ? listing.assets.length : 1,
       assets: listing.assets.map((asset) => ({ id: asset.id, assetIdentifier: asset.assetIdentifier, status: asset.status })),
-      days: buildCalendarDays(listing, days),
+      days: calendar,
       // Periods touching the month, for showing and (later) managing them; no renter details
       bookings: [
         ...listing.assets.flatMap((asset) => asset.bookings.map((b) => ({ ...period(b), rentalAssetId: asset.id, status: b.status }))),
@@ -282,7 +284,7 @@ class RentalCalendarService {
   async getPublicAvailability({ rentalId, month, year, timeZone }) {
     const { days, start, end } = monthDays(year, month, timeZone);
     const listing = await prisma.rentalListing.findFirst({
-      where: { id: rentalId, status: 'ACTIVE' },
+      where: { id: rentalId, status: { in: ['ACTIVE', 'BOOKED'] } },
       select: calendarSelect(start, end),
     });
     if (!listing) {
@@ -297,7 +299,7 @@ class RentalCalendarService {
       monthStart: new Date(start).toISOString(),
       monthEnd: new Date(end).toISOString(),
       totalAssets: listing.assets.length > 0 ? listing.assets.length : 1,
-      days: buildCalendarDays(listing, days).map((day) => ({
+      days: (await bookingDays(listing, days)).map((day) => ({
         date: day.date,
         available: day.availableAssets > 0,
         availableAssets: day.availableAssets,
@@ -308,3 +310,28 @@ class RentalCalendarService {
 }
 
 export default new RentalCalendarService();
+
+// A confirmed request reserves the listing immediately, even for a later pickup.
+// Keep the actual booking dates unchanged for the receipt and rental agreement.
+async function bookingDays(listing, days) {
+  const calendar = buildCalendarDays(listing, days);
+  if (listing.status !== 'BOOKED') return calendar;
+  const approved = await prisma.rentalBooking.findMany({
+    where: { rentalListingId: listing.id, status: 'ACCEPTED' },
+    select: { approvedAt: true, updatedAt: true, startDate: true, endDate: true },
+  });
+  return calendar.map((day, index) => {
+    const { start, end } = days[index];
+    const reserved = approved.some(b => {
+      const approvedAt = b.approvedAt ?? b.updatedAt;
+      return (approvedAt >= start && approvedAt < end) || overlaps(b, start, end);
+    });
+    if (!reserved) return day;
+    return {
+      ...day, status: DAY_STATUS.BOOKED,
+      bookedAssets: day.bookedAssets + day.availableAssets,
+      bookedAssetIds: listing.assets.filter(a => a.status === 'AVAILABLE' && !day.blackoutAssetIds.includes(a.id)).map(a => a.id),
+      availableAssets: 0,
+    };
+  });
+}
