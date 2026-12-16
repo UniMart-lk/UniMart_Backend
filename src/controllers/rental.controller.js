@@ -18,7 +18,7 @@ import {
   saveSecurityDeposit,
   validateListingExtras,
 } from '../services/rentalListingExtras.service.js';
-import { uploadMarketplaceImage } from '../services/supabaseStorage.service.js';
+import { uploadRentalImage } from '../services/supabaseStorage.service.js';
 import rentalCalendarService, { validateCalendarRequest } from '../services/rentalCalendar.service.js';
 import rentalBlackoutService, {
   parseBlackoutId,
@@ -537,7 +537,7 @@ class RentalController {
       return res.status(400).json({ status: 'error', message: 'Select a photo to upload.' });
     }
     try {
-      const imageUrl = await uploadMarketplaceImage(req.user.id, req.file);
+      const imageUrl = await uploadRentalImage(req.user.id, req.file);
       return res.status(201).json({ status: 'success', data: { imageUrl } });
     } catch (error) {
       console.error('Failed to upload rental photo:', error.message);

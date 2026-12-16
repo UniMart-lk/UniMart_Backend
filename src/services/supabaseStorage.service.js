@@ -87,6 +87,15 @@ async function uploadImage(objectPath, file) {
   return data.publicUrl;
 }
 
+export function rentalImageFolder(userId) {
+  return `Rentals/${userId}/`;
+}
+
+export async function uploadRentalImage(userId, file) {
+  const extension = getImageExtension(file);
+  return uploadImage(`${rentalImageFolder(userId)}${randomUUID()}.${extension}`, file);
+}
+
 export async function uploadMarketplaceImage(userId, file) {
   const extension = getImageExtension(file);
   return uploadImage(`marketplace/${userId}/${randomUUID()}.${extension}`, file);

@@ -5,6 +5,7 @@
 //   - availability: an optional "available from - until" range, enforced with the existing blackout periods
 //     (the days before "from" and up to a year after "until" are blocked on every unit)
 import prisma from '../config/prisma.js';
+import { rentalImageFolder } from './supabaseStorage.service.js';
 import { RentalValidationError } from './rental.service.js';
 
 export const MAX_LISTING_IMAGES = 5;
@@ -16,7 +17,7 @@ export const AVAILABILITY_BLACKOUT_REASON = 'Outside the availability set when t
 const DAY_MS = 24 * 60 * 60 * 1000;
 const UPLOADED_FILE_NAME = /^[A-Za-z0-9-]+\.(jpg|jpeg|png|webp)$/;
 
-/** Public URL prefix of images a user uploaded through the rental/marketplace image upload, or null if not configured */
+/** Public URL prefix for this user's rental uploads, or null if storage is not configured. */
 export function uploadedImagePrefix(userId) {
   const { SUPABASE_URL, SUPABASE_STORAGE_BUCKET } = process.env;
   if (!SUPABASE_URL || !SUPABASE_STORAGE_BUCKET) return null;
@@ -26,7 +27,7 @@ export function uploadedImagePrefix(userId) {
   } catch {
     return null;
   }
-  return `${origin}/storage/v1/object/public/${SUPABASE_STORAGE_BUCKET}/marketplace/${userId}/`;
+  return `${origin}/storage/v1/object/public/${SUPABASE_STORAGE_BUCKET}/${rentalImageFolder(userId)}`;
 }
 
 function imagesValue(value, userId) {
