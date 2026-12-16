@@ -45,10 +45,17 @@ router.get('/users/:id', requireAdmin, (req, res) => adminController.getUserById
 router.patch('/users/:id/status', requireAdmin, (req, res) => adminController.updateUserStatus(req, res));
 router.delete('/users/:id', requireAdmin, (req, res) => adminController.deleteUser(req, res));
 
-// Analytics summary
+// Analytics summary & System Monitor
 router.get('/analytics/dashboard', requireAdmin, dashboard);
 router.get('/analytics/dashboard/:kind', requireAdmin, dashboardDetails);
 router.get('/analytics/metrics', requireAdmin, (req, res) => adminController.getMetrics(req, res));
+router.get('/system-monitor', requireAdmin, (req, res) => adminController.getSystemMonitor(req, res));
+router.patch('/system-monitor/maintenance', requireAdmin, (req, res) =>
+  adminController.updateMaintenanceMode(req, res)
+);
+router.patch('/system-monitor/thresholds', requireAdmin, (req, res) =>
+  adminController.updateSystemThresholds(req, res)
+);
 
 export default router;
 
