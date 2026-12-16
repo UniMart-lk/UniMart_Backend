@@ -454,6 +454,7 @@ class MarketplaceController {
       const updated = await marketplaceService.updateProductStatus(id, userId, status, buyerId);
       const { reviewNotification, ...product } = updated;
       const io = req.app.get('io');
+      io?.to(`user:${userId}`).emit('marketplace:status', { id, status: product.status });
       if (reviewNotification && io) {
         io.to(`user:${reviewNotification.recipientId}`).emit('notification:new', reviewNotification);
       }

@@ -24,6 +24,8 @@ const conversationInclude = {
 };
 
 const productSelect = {
+  status: true,
+  provider: { select: { userId: true } },
   id: true,
   title: true,
   description: true,
@@ -60,9 +62,10 @@ async function formatConversation(conversation, userId) {
     }),
   ]);
 
+  const { provider, ...details } = product || {};
   return {
     ...conversation,
-    product,
+    product: product ? { ...details, isOwner: provider?.userId === userId } : null,
     unreadCount,
   };
 }

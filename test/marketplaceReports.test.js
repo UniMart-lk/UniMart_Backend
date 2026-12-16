@@ -108,3 +108,18 @@ test('admin queue counts separate open reports on one product and excludes close
   assert.equal((await query({ queue: 'approved' })).reports[0].status, 'RESOLVED');
   assert.equal((await query({ queue: 'dismissed' })).reports[0].status, 'DISMISSED');
 });
+
+test('only the recorded buyer can report a sold product without changing the sale', async t => {
+  const { call, product, reports, notifications } = fixture(t, 'SOLD');
+  product.buyerId = 12;
+  assert.equal(await call(submitReport, report, 3), 403);
+  assert.equal(await call(submitReport, report, 13), 409);
+  assert.equal(await call(submitReport, report, 12), 201);
+  assert.equal(await call(submitReport, report, 12), 409);
+  assert.equal(product.status, 'SOLD');
+  assert.equal(product.buyerId, 12);
+  assert.equal(reports[0].reporterId, 12);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].recipientId, 3);
+  assert.doesNotMatch(notifications[0].content, /still sell/);
+});
