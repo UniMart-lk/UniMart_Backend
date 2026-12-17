@@ -6,7 +6,7 @@ function reviewError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
 }
 
-async function refreshRating(tx, providerId) {
+export async function refreshRating(tx, providerId) {
   const stats = await tx.review.aggregate({
     where: { providerId, status: 'PUBLISHED' },
     _avg: { rating: true },

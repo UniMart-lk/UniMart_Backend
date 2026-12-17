@@ -18,6 +18,12 @@ class AuthService {
       throw error;
     }
 
+    if (typeof email !== 'string' || !email.includes('@')) {
+      const error = new Error('Incomplete email address. Please enter a valid email address');
+      error.statusCode = 400;
+      throw error;
+    }
+
     // Find user by email
     const user = await prisma.user.findUnique({
       where: { email: email.trim().toLowerCase() },
