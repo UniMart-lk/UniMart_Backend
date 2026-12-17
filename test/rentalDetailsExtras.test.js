@@ -60,7 +60,7 @@ const review = (id, providerId, rating, createdAt, extra = {}) => ({
   status: 'PUBLISHED',
   createdAt: D(createdAt),
   userId: 100 + id,
-  user: { id: 100 + id, email: `reviewer${id}@campus.ac.lk`, passwordHash: 'hash', userProfile: { fullName: `Reviewer ${id}`, userType: 'STUDENT', university: 'UoM' } },
+  user: { id: 100 + id, email: `reviewer${id}@campus.ac.lk`, passwordHash: 'hash', userProfile: { fullName: `Reviewer ${id}`, profilePictureUrl: 'https://example.test/avatar.jpg', userType: 'STUDENT', university: 'UoM' } },
   ...extra,
 });
 function baseReviews() {
@@ -134,7 +134,7 @@ async function fakeReviewFindMany(args) {
   return reviews
     .filter((r) => reviewMatches(r, args.where))
     .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
-    .slice(0, args.take)
+    .slice(args.skip, args.skip + args.take)
     .map((r) => pickSelect(r, args.select));
 }
 
@@ -277,13 +277,18 @@ describe('GET /api/rentals/:id/reviews', () => {
       comment: 'Comment 2',
       transactionType: 'MARKETPLACE',
       createdAt: '2026-12-01T00:00:00.000Z',
-      reviewer: { name: 'Reviewer 2', userType: 'STUDENT' },
+      reviewer: { avatarUrl: 'https://example.test/avatar.jpg', name: 'Reviewer 2', userType: 'STUDENT' },
     });
+  });
+
+  test('pages through provider reviews', async () => {
+    const { body } = await get('/api/rentals/50/reviews?limit=2&offset=2');
+    assert.deepEqual(body.data.reviews.map(r => r.id), [4]);
   });
 
   test('a reviewer without a profile is shown as "UniMart user"', async () => {
     const { body } = await get('/api/rentals/50/reviews');
-    assert.deepEqual(body.data.reviews[2].reviewer, { name: 'UniMart user', userType: null });
+    assert.deepEqual(body.data.reviews[2].reviewer, { avatarUrl: null, name: 'UniMart user', userType: null });
   });
 
   test('reveals no reviewer email, account, university or ids', async () => {
@@ -293,7 +298,7 @@ describe('GET /api/rentals/:id/reviews', () => {
       assert.ok(!text.includes(secret), `response contains ${secret}`);
     }
     const { args } = calls.find((c) => c.model === 'review.findMany');
-    assert.deepEqual(args.select.user, { select: { userProfile: { select: { fullName: true, userType: true } } } });
+    assert.deepEqual(args.select.user, { select: { userProfile: { select: { fullName: true, userType: true, profilePictureUrl: true } } } });
     assert.deepEqual(args.where, { providerId: 7, status: 'PUBLISHED' });
   });
 
