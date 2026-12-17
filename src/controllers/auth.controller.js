@@ -1,6 +1,31 @@
 import authService from '../services/auth.service.js';
 import { evidenceLink } from '../services/verificationStorage.service.js';
 
+function loginErrorResponse(error, context) {
+  const isPoolTimeout =
+    error.code === 'P2024' ||
+    /timed out fetching a new connection from the connection pool/i.test(error.message || '');
+
+  if (isPoolTimeout) {
+    console.warn(`${context}: Prisma connection pool is saturated.`);
+    return {
+      statusCode: 503,
+      message: 'Login is temporarily unavailable. Please try again shortly.',
+    };
+  }
+
+  const statusCode = error.statusCode || 500;
+  if (statusCode >= 500) {
+    console.error(`${context}:`, error);
+    return {
+      statusCode,
+      message: 'Unable to sign in right now. Please try again later.',
+    };
+  }
+
+  return { statusCode, message: error.message || 'Unable to sign in.' };
+}
+
 class AuthController {
   async verificationDocument(req, res) {
     try {
@@ -38,10 +63,10 @@ class AuthController {
         data: result,
       });
     } catch (error) {
-      const statusCode = error.statusCode || 500;
+      const { statusCode, message } = loginErrorResponse(error, 'Login failed');
       return res.status(statusCode).json({
         status: 'error',
-        message: error.message || 'Internal server error during login',
+        message,
       });
     }
   }
@@ -73,10 +98,10 @@ class AuthController {
         data: result,
       });
     } catch (error) {
-      const statusCode = error.statusCode || 500;
+      const { statusCode, message } = loginErrorResponse(error, 'Admin login failed');
       return res.status(statusCode).json({
         status: 'error',
-        message: error.message || 'Internal server error during admin login',
+        message,
       });
     }
   }

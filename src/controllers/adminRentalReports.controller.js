@@ -22,6 +22,42 @@ const CHAT_FILTER = {
 const CHAT_MARKER =
   /^[^\[\r\n]+ \[rental chat (\d+), booking (\d+)\](?:: |$)/;
 
+// Parse positive integers used for database IDs and pagination.
+export function parseDatabaseId(value) {
+  if (
+    typeof value !== 'string' &&
+    typeof value !== 'number'
+  ) {
+    return null;
+  }
+
+  const text = String(value);
+
+  if (!/^\d+$/.test(text)) return null;
+
+  const id = Number(text);
+
+  return Number.isSafeInteger(id) && id > 0 && id <= 2147483647
+    ? id
+    : null;
+}
+
+export function parsePositiveInteger(value) {
+  if (typeof value !== 'string' && typeof value !== 'number') {
+    return null;
+  }
+
+  const text = String(value);
+
+  if (!/^\d+$/.test(text)) return null;
+
+  const integer = Number(text);
+
+  return Number.isSafeInteger(integer) && integer > 0
+    ? integer
+    : null;
+}
+
 // Safe user fields
 const personSelect = {
   id: true,
