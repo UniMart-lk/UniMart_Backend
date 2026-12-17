@@ -60,6 +60,32 @@ class ChatController {
     }
   }
 
+  async createRentalConversation(req, res) {
+    const listingId = parsePositiveId(req.params.listingId);
+    if (!listingId || listingId > 2147483647) {
+      return res.status(400).json({ status: 'error', message: 'Invalid rental listing ID.' });
+    }
+    try {
+      const data = await chatService.createRentalConversation(req.user.id, listingId);
+      return res.status(200).json({ status: 'success', data });
+    } catch (error) {
+      return respondWithChatError(res, error, 'Could not start rental conversation.');
+    }
+  }
+
+  async openBookingChat(req, res) {
+    const bookingId = parsePositiveId(req.params.bookingId);
+    if (!bookingId || bookingId > 2147483647) {
+      return res.status(400).json({ status: 'error', message: 'Invalid booking ID.' });
+    }
+    try {
+      const data = await chatService.openBookingChat(req.user.id, bookingId);
+      return res.status(200).json({ status: 'success', data });
+    } catch (error) {
+      return respondWithChatError(res, error, 'Could not open rental conversation.');
+    }
+  }
+
   async getConversations(req, res) {
     try {
       const conversations = await chatService.getConversations(req.user.id);
@@ -79,7 +105,7 @@ class ChatController {
     }
 
     try {
-      const conversation = await chatService.getConversation(req.user.id, conversationId);
+      const conversation = await chatService.getConversation(req.user.id, conversationId, req.query.history === 'full');
       return res.status(200).json({ status: 'success', data: conversation });
     } catch (error) {
       return respondWithChatError(res, error, 'Could not load conversation.');

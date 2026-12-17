@@ -53,7 +53,7 @@ class BookingController {
    */
   async createBooking(req, res) {
     try {
-      const { rentalListingId, startDate, endDate } = req.body;
+      const { rentalListingId, startDate, endDate, selectedAddons } = req.body;
 
       if (!rentalListingId || isNaN(Number(rentalListingId))) {
         return res.status(400).json({
@@ -69,13 +69,24 @@ class BookingController {
         });
       }
 
+      if (!req.user.userProfile?.isCompleted) {
+        return res.status(403).json({ status: 'error', message: 'Complete your profile before booking.' });
+      }
+      const requestNote = req.body.requestNote ?? '';
+      if (typeof requestNote !== 'string' || requestNote.length > 200) {
+        return res.status(400).json({ status: 'error', message: 'Notes must be at most 200 characters.' });
+      }
       const result = await bookingService.createBookingWithConcurrencyLock({
         userId: req.user.id,
         rentalListingId: Number(rentalListingId),
         startDate,
         endDate,
+        calendarDays: req.body.calendarDays === true,
+        requestNote: requestNote.trim() || null,
+        selectedAddons,
       });
 
+      req.app.get('io')?.to('user:' + result.booking.rentalListing.provider.userId).emit('notifications:changed');
       return res.status(201).json({
         status: 'success',
         message: 'Booking placed successfully! Reserved time slot has been secured.',
@@ -233,7 +244,7 @@ class BookingController {
   }
 
   /**
-   * Provider updates booking status (ACCEPTED, REJECTED, COMPLETED)
+   * Provider updates booking status (ACCEPTED, REJECTED, PICKUP, COMPLETED)
    * PATCH /api/bookings/:id/status
    */
   async updateBookingStatus(req, res) {
@@ -251,7 +262,7 @@ class BookingController {
       if (!status) {
         return res.status(400).json({
           status: 'error',
-          message: 'Status is required (ACCEPTED, REJECTED, or COMPLETED).',
+          message: 'Status is required (ACCEPTED, REJECTED, PICKUP, or COMPLETED).',
         });
       }
 
@@ -261,9 +272,10 @@ class BookingController {
         status: String(status).trim(),
       });
 
+      req.app.get('io')?.to('user:' + result.userId).emit('notifications:changed');
       return res.status(200).json({
         status: 'success',
-        message: `Booking status updated to ${status}.`,
+        message: status === 'PICKUP' ? 'Pickup confirmed.' : `Booking status updated to ${status}.`,
         data: result,
       });
     } catch (error) {

@@ -24,6 +24,8 @@ const conversationInclude = {
 };
 
 const productSelect = {
+  status: true,
+  provider: { select: { userId: true } },
   id: true,
   title: true,
   description: true,
@@ -44,8 +46,20 @@ function createChatError(message, status) {
 }
 
 async function formatConversation(conversation, userId) {
+  const inquiry = conversation.itemType === 'RENTAL' && conversation.itemId < 0;
   const [product, unreadCount] = await Promise.all([
-    conversation.itemType === 'MARKETPLACE' && conversation.itemId
+    inquiry
+      ? prisma.rentalListing.findUnique({
+          where: { id: -conversation.itemId },
+          select: {
+            id: true, title: true, rentalPrice: true, rentalPeriod: true,
+            category: { select: { name: true } },
+            images: { select: { imageUrl: true }, orderBy: { isPrimary: 'desc' }, take: 1 },
+            vehicleDetail: { select: { pickupLocationName: true } },
+            equipmentDetail: { select: { pickupLocationName: true } },
+          },
+        })
+      : conversation.itemType === 'MARKETPLACE' && conversation.itemId
       ? prisma.marketplaceProduct.findUnique({
           where: { id: conversation.itemId },
           select: productSelect,
@@ -60,11 +74,67 @@ async function formatConversation(conversation, userId) {
     }),
   ]);
 
+  if (inquiry) {
+    return {
+      ...conversation,
+      itemId: -conversation.itemId,
+      rentalListing: product && {
+        ...product,
+        listingType: 'rental',
+        location: product.vehicleDetail?.pickupLocationName || product.equipmentDetail?.pickupLocationName,
+      },
+      unreadCount,
+    };
+  }
+
+  const { provider, ...details } = product || {};
   return {
     ...conversation,
-    product,
+    product: product ? { ...details, isOwner: provider?.userId === userId } : null,
     unreadCount,
   };
+}
+
+function inboxWhere(userId) {
+  return {
+    AND: [{ OR: [{ itemType: 'MARKETPLACE' }, { itemType: 'RENTAL', itemId: { lt: 0 } }] }],
+    OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+  };
+}
+
+async function openListingConversation(userId, sellerId, itemType, itemId) {
+  if (sellerId === userId) {
+    throw createChatError('You cannot start a chat with yourself.', 400);
+  }
+
+  const participantOneId = Math.min(userId, sellerId);
+  const participantTwoId = Math.max(userId, sellerId);
+  const conversation = await prisma.conversation.upsert({
+    where: {
+      participantOneId_participantTwoId_itemType_itemId: {
+        participantOneId,
+        participantTwoId,
+        itemType,
+        itemId,
+      },
+    },
+    create: {
+      participantOneId,
+      participantTwoId,
+      itemType,
+      itemId,
+    },
+    update: {},
+    include: {
+      ...conversationInclude,
+      messages: {
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      },
+    },
+  });
+
+  return formatConversation(conversation, userId);
 }
 
 const chatService = {
@@ -81,46 +151,40 @@ const chatService = {
       throw createChatError('Product not found.', 404);
     }
 
-    const sellerId = product.provider.userId;
-    if (sellerId === userId) {
-      throw createChatError('You cannot start a chat with yourself.', 400);
-    }
+    return openListingConversation(userId, product.provider.userId, 'MARKETPLACE', productId);
+  },
 
-    const participantOneId = Math.min(userId, sellerId);
-    const participantTwoId = Math.max(userId, sellerId);
-    const conversation = await prisma.conversation.upsert({
-      where: {
-        participantOneId_participantTwoId_itemType_itemId: {
-          participantOneId,
-          participantTwoId,
-          itemType: 'MARKETPLACE',
-          itemId: productId,
-        },
-      },
-      create: {
-        participantOneId,
-        participantTwoId,
-        itemType: 'MARKETPLACE',
-        itemId: productId,
-      },
-      update: {},
-      include: {
-        ...conversationInclude,
-        messages: {
-          orderBy: { createdAt: 'desc' },
-          take: 50,
-        },
+  async createRentalConversation(userId, listingId) {
+    const listing = await prisma.rentalListing.findUnique({
+      where: { id: listingId, status: { in: ['ACTIVE', 'BOOKED'] } },
+      select: { provider: { select: { userId: true } } },
+    });
+    if (!listing) throw createChatError('Rental listing not found.', 404);
+    // Positive RENTAL keys identify bookings. Negative keys identify listing inquiries.
+    return openListingConversation(userId, listing.provider.userId, 'RENTAL', -listingId);
+  },
+
+  async openBookingChat(userId, bookingId) {
+    const booking = await prisma.rentalBooking.findUnique({
+      where: { id: bookingId },
+      select: {
+        userId: true, rentalListingId: true,
+        rentalListing: { select: { provider: { select: { userId: true } } } },
       },
     });
-
-    return formatConversation(conversation, userId);
+    const ownerId = booking?.rentalListing?.provider?.userId;
+    if (!ownerId || (userId !== booking.userId && userId !== ownerId)) {
+      throw createChatError('Booking not found.', 404);
+    }
+    // Use the same listing key in either direction, even for repeat bookings.
+    const otherId = userId === ownerId ? booking.userId : ownerId;
+    return openListingConversation(userId, otherId, 'RENTAL', -booking.rentalListingId);
   },
 
   async getConversations(userId) {
     const conversations = await prisma.conversation.findMany({
       where: {
-        itemType: 'MARKETPLACE',
-        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+        ...inboxWhere(userId),
       },
       include: {
         ...conversationInclude,
@@ -137,12 +201,11 @@ const chatService = {
     );
   },
 
-  async getConversation(userId, conversationId) {
+  async getConversation(userId, conversationId, fullHistory = false) {
     const conversation = await prisma.conversation.findFirst({
       where: {
         id: conversationId,
-        itemType: 'MARKETPLACE',
-        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+        ...inboxWhere(userId),
       },
       include: {
         ...conversationInclude,
@@ -157,6 +220,26 @@ const chatService = {
       throw createChatError('Conversation not found.', 404);
     }
 
+    if (fullHistory && conversation.itemType === 'RENTAL' && conversation.itemId < 0) {
+      // Older releases keyed chats by booking ID. Read those messages in place,
+      // only for this listing and this exact pair of accounts.
+      const { participantOneId, participantTwoId } = conversation;
+      const bookings = await prisma.rentalBooking.findMany({
+        where: { rentalListingId: -conversation.itemId, userId: { in: [participantOneId, participantTwoId] } },
+        select: { id: true },
+      });
+      const sources = [{ conversationId }];
+      if (bookings.length) {
+        sources.push({ conversation: {
+          participantOneId, participantTwoId, itemType: 'RENTAL',
+          itemId: { in: bookings.map(row => row.id) },
+        } });
+      }
+      conversation.messages = await prisma.message.findMany({
+        where: { OR: sources },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+    }
     return formatConversation(conversation, userId);
   },
 
@@ -164,8 +247,7 @@ const chatService = {
     const conversation = await prisma.conversation.findFirst({
       where: {
         id: conversationId,
-        itemType: 'MARKETPLACE',
-        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+        ...inboxWhere(userId),
       },
       select: { id: true },
     });
@@ -186,8 +268,7 @@ const chatService = {
     const conversation = await prisma.conversation.findFirst({
       where: {
         id: conversationId,
-        itemType: 'MARKETPLACE',
-        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+        ...inboxWhere(userId),
       },
       select: {
         id: true,
@@ -245,15 +326,14 @@ const chatService = {
       });
 
       return { message: createdMessage, notification };
-    });
+    }, { timeout: 15000 });
   },
 
   async markConversationRead(userId, conversationId) {
     const conversation = await prisma.conversation.findFirst({
       where: {
         id: conversationId,
-        itemType: 'MARKETPLACE',
-        OR: [{ participantOneId: userId }, { participantTwoId: userId }],
+        ...inboxWhere(userId),
       },
       select: { id: true },
     });

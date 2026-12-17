@@ -273,6 +273,16 @@ class MarketplaceController {
    * Handle fetching user's own listings
    * GET /api/marketplace/my-listings
    */
+  async getPurchases(req, res) {
+    try {
+      const data = await marketplaceService.getPurchases(req.user.id);
+      return res.status(200).json({ status: 'success', data });
+    } catch (error) {
+      console.error('Failed to load purchases:', error);
+      return res.status(500).json({ status: 'error', message: 'Could not load purchased items.' });
+    }
+  }
+
   async getMyListings(req, res) {
     try {
       const userId = req.user?.id;
@@ -454,6 +464,7 @@ class MarketplaceController {
       const updated = await marketplaceService.updateProductStatus(id, userId, status, buyerId);
       const { reviewNotification, ...product } = updated;
       const io = req.app.get('io');
+      io?.to(`user:${userId}`).emit('marketplace:status', { id, status: product.status });
       if (reviewNotification && io) {
         io.to(`user:${reviewNotification.recipientId}`).emit('notification:new', reviewNotification);
       }

@@ -136,19 +136,23 @@ before(async () => {
     conversations
       .filter(
         (conversation) =>
-          conversation.itemType === where.itemType &&
+          where.AND[0].OR.some(f => f.itemType === conversation.itemType &&
+          (!f.itemId || conversation.itemId < f.itemId.lt)) &&
           (conversation.participantOneId === where.OR[0].participantOneId ||
             conversation.participantTwoId === where.OR[1].participantTwoId)
       )
       .map((conversation) => includedConversation(conversation, include));
-  prisma.conversation.findFirst = async ({ where }) =>
-    conversations.find(
+  prisma.conversation.findFirst = async ({ where, include }) => {
+    const row = conversations.find(
       (conversation) =>
         conversation.id === where.id &&
-        conversation.itemType === where.itemType &&
+        where.AND[0].OR.some(f => f.itemType === conversation.itemType &&
+          (!f.itemId || conversation.itemId < f.itemId.lt)) &&
         (conversation.participantOneId === where.OR[0].participantOneId ||
           conversation.participantTwoId === where.OR[1].participantTwoId)
-    ) || null;
+    );
+    return row ? includedConversation(row, include) : null;
+  };
   prisma.conversation.update = async ({ where, data }) => {
     const conversation = conversations.find((item) => item.id === where.id);
     Object.assign(conversation, data);
@@ -370,4 +374,76 @@ test('marketplace listing owners cannot start conversations with themselves', as
   const response = await request('POST', '/marketplace/41', 22);
   assert.equal(response.status, 400);
   assert.equal(conversations.length, 0);
+});
+
+test('listing and request buttons share one chat, separate from legacy booking threads', async t => {
+  const originalBooking = prisma.rentalBooking.findUnique;
+  t.after(() => { prisma.rentalBooking.findUnique = originalBooking; });
+  prisma.rentalBooking.findUnique = async ({ where }) => [65, 66].includes(where.id)
+    ? { userId: 11, rentalListingId: 41, rentalListing: { provider: { userId: 22 } } } : null;
+  const original = prisma.rentalListing.findUnique;
+  t.after(() => { prisma.rentalListing.findUnique = original; });
+  prisma.rentalListing.findUnique = async ({ where }) => where.id === 41
+    ? { id: 41, provider: { userId: 22 }, title: 'Mouse' } : null;
+  conversations.push({ id: 99, itemType: 'RENTAL', itemId: 41, participantOneId: 11, participantTwoId: 22 });
+  assert.equal((await request('POST', '/rental/41', 22)).status, 400);
+  assert.equal((await request('POST', '/rental/42', 11)).status, 404);
+  const opened = await request('POST', '/rental/41', 11);
+  assert.equal(opened.status, 200);
+  const { id, rentalListing } = opened.body.data;
+  assert.equal(rentalListing.id, 41);
+  assert.notEqual(id, 99);
+  assert.equal((await request('POST', '/rental/41', 11)).body.data.id, id);
+  const path = '/' + id;
+  assert.equal((await request('POST', '/99/messages', 11, { text: 'test' })).status, 404);
+  assert.equal((await request('POST', path + '/messages', 33, { text: 'test' })).status, 404);
+  const sent = await request('POST', path + '/messages', 11, { text: 'Available?' });
+  assert.equal(sent.status, 201);
+  assert.equal(sent.body.data.receiverId, 22);
+  assert.equal((await request('POST', '/booking/65', 33)).status, 404);
+  assert.equal((await request('POST', '/booking/0', 11)).status, 400);
+  assert.equal((await request('POST', '/booking/65', 11)).body.data.id, id);
+  const providerChat = await request('POST', '/booking/66', 22);
+  assert.equal(providerChat.body.data.id, id);
+  assert.equal(providerChat.body.data.messages[0].messageContent, 'Available?');
+  assert.equal(notifications[0].referenceType, 'CHAT');
+  assert.equal(notifications[0].referenceId, id);
+  assert.equal((await request('GET', '/', 22)).body.data.length, 1);
+  assert.equal((await request('GET', path, 22)).body.data.unreadCount, 1);
+  assert.equal((await request('PATCH', path + '/read', 22)).status, 200);
+  const reply = await request('POST', path + '/messages', 22, { text: 'Yes' });
+  assert.equal(reply.body.data.receiverId, 11);
+  assert.equal((await request('GET', path, 11)).body.data.messages.length, 2);
+
+  const previousBookings = prisma.rentalBooking.findMany;
+  const previousMessages = prisma.message.findMany;
+  t.after(() => {
+    prisma.rentalBooking.findMany = previousBookings;
+    prisma.message.findMany = previousMessages;
+  });
+  prisma.rentalBooking.findMany = async ({ where }) => {
+    assert.deepEqual(where, { rentalListingId: 41, userId: { in: [11, 22] } });
+    return [{ id: 65 }, { id: 66 }];
+  };
+  prisma.message.findMany = async ({ where, orderBy }) => {
+    assert.deepEqual(where.OR, [{ conversationId: id }, { conversation: {
+      participantOneId: 11, participantTwoId: 22, itemType: 'RENTAL', itemId: { in: [65, 66] },
+    } }]);
+    assert.deepEqual(orderBy, [{ createdAt: 'asc' }, { id: 'asc' }]);
+    return [...Array.from({ length: 101 }, (_, i) => ({
+      id: 1000 + i, conversationId: 88, messageContent: 'Earlier rental ' + i,
+    })), ...messages];
+  };
+  const repeat = await request('POST', '/booking/66', 11);
+  assert.equal(repeat.body.data.id, id);
+  const history = await request('GET', path + '?history=full', 11);
+  assert.equal(history.body.data.messages.length, 103);
+  assert.equal(history.body.data.messages[0].messageContent, 'Earlier rental 0');
+  assert.equal(history.body.data.messages.at(-1).messageContent, 'Yes');
+  const accepted = await request('POST', '/booking/65', 22);
+  assert.equal(accepted.body.data.id, id);
+  const providerHistory = await request('GET', '/' + accepted.body.data.id + '?history=full', 22);
+  assert.deepEqual(providerHistory.body.data.messages, history.body.data.messages);
+  assert.equal(conversations.length, 2); // One existing legacy thread and one shared listing thread.
+  assert.equal((await request('GET', path + '?history=full', 33)).status, 404);
 });

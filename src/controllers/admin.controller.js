@@ -1,4 +1,6 @@
+import { deleteAccounts } from '../services/accountDeletion.service.js';
 import prisma from '../config/prisma.js';
+import { evidenceLink } from '../services/verificationStorage.service.js';
 import emailService from '../services/email.service.js';
 import {
   getSystemMonitorSnapshot,
@@ -7,6 +9,23 @@ import {
 } from '../services/systemMonitor.service.js';
 
 class AdminController {
+  async verificationDocument(req, res) {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ message: 'Invalid provider ID.' });
+    try {
+      const provider = await prisma.providerProfile.findUnique({
+        where: { id },
+        select: { userId: true, verificationDocUrl: true },
+      });
+      if (!provider) return res.status(404).json({ message: 'Provider not found.' });
+      const url = await evidenceLink(provider.userId, provider.verificationDocUrl, req.query.download === '1');
+      res.set('Cache-Control', 'private, no-store');
+      return res.json({ status: 'success', data: { url } });
+    } catch (error) {
+      return res.status(error.statusCode || 500).json({ status: 'error', message: 'Unable to open verification document.' });
+    }
+  }
+
   /**
    * List marketplace products for admin inspection, including non-available statuses.
    * GET /api/admin/marketplace-listings
@@ -1197,8 +1216,8 @@ class AdminController {
    */
   async deleteUser(req, res) {
     try {
-      const targetUserId = parseInt(req.params.id, 10);
-      if (!targetUserId || isNaN(targetUserId)) {
+      const targetUserId = Number(req.params.id);
+      if (!Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
         return res.status(400).json({
           status: 'error',
           message: 'Invalid user ID.',
@@ -1224,17 +1243,16 @@ class AdminController {
         });
       }
 
-      await prisma.user.delete({ where: { id: targetUserId } });
+      const result = await deleteAccounts([targetUserId], req.user.id);
+      if (!result.count) return res.status(409).json({ status: 'error', message: 'Account no longer eligible for deletion.' });
 
       return res.status(200).json({
         status: 'success',
-        message: 'User account deleted successfully.',
+        message: result.imagesPending ? 'Account deleted. Some images remain in storage. Retrying cleanup.' : 'User account deleted successfully.',
       });
     } catch (error) {
-      return res.status(500).json({
-        status: 'error',
-        message: error.message || 'Internal server error while deleting user.',
-      });
+      console.error('Account deletion failed', error);
+      return res.status(500).json({ status: 'error', message: 'Account deletion failed. Refresh the list and try again.' });
     }
   }
 
@@ -1253,34 +1271,24 @@ class AdminController {
         });
       }
 
-      const numericIds = ids
-        .map((id) => parseInt(id, 10))
-        .filter((id) => Number.isInteger(id) && id > 0 && id !== req.user?.id);
-
-      if (numericIds.length === 0) {
+      const numericIds = ids.map(id => /^\d+$/.test(String(id)) && !Array.isArray(id) ? Number(id) : NaN);
+      if (numericIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
         return res.status(400).json({
           status: 'error',
-          message: 'No valid non-admin user IDs provided.',
+          message: 'Invalid user ID in selection.',
         });
       }
 
-      const result = await prisma.user.deleteMany({
-        where: {
-          id: { in: numericIds },
-          role: { not: 'ADMIN' },
-        },
-      });
+      const result = await deleteAccounts(numericIds, req.user.id);
 
       return res.status(200).json({
         status: 'success',
-        message: `Deleted ${result.count} user account(s).`,
+        message: `Deleted ${result.count} user account(s).` + (result.imagesPending ? ' Some images remain in storage. Retrying cleanup.' : ''),
         data: { deletedCount: result.count },
       });
     } catch (error) {
-      return res.status(500).json({
-        status: 'error',
-        message: error.message || 'Internal server error during bulk delete.',
-      });
+      console.error('Account deletion failed', error);
+      return res.status(500).json({ status: 'error', message: 'Account deletion failed. Refresh the list and try again.' });
     }
   }
 

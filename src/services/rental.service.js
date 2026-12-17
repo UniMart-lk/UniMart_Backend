@@ -463,6 +463,7 @@ const rentalDetailSelect = {
       verificationStatus: true,
       overallRating: true,
       totalReviews: true,
+      user: { select: { userProfile: { select: { profilePictureUrl: true } } } },
       // "Member since" on the details screen
       createdAt: true,
     },
@@ -547,6 +548,66 @@ export async function findOwnedListing(tx, providerId, rentalId, forbiddenMessag
 const COUNTED_RENTAL_STATUSES = ['ACCEPTED', 'COMPLETED'];
 
 class RentalService {
+  async setListingAvailability(providerId, id, available) {
+    const status = available ? 'ACTIVE' : 'BOOKED';
+    // Check ownership and moderation state in the same write to avoid racing an admin suspension.
+    const result = await prisma.rentalListing.updateMany({
+      where: { id, providerId, status: { in: ['ACTIVE', 'BOOKED', 'INACTIVE'] },
+        ...(available && { bookings: { none: { status: 'ACCEPTED' } } }) },
+      data: { status },
+    });
+    return result.count ? status : null;
+  }
+
+  async getFavoriteIds(userId) {
+    const rows = await prisma.rentalFavorite.findMany({
+      where: { userId },
+      select: { rentalListingId: true },
+    });
+    return rows.map(row => row.rentalListingId);
+  }
+
+  async setFavorite(userId, rentalListingId, saved) {
+    const key = { userId, rentalListingId };
+    if (!saved) return prisma.rentalFavorite.deleteMany({ where: key });
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id: rentalListingId, status: { in: ['ACTIVE', 'BOOKED'] } },
+      select: { id: true },
+    });
+    if (!listing) throw new RentalNotFoundError('Rental unavailable.');
+    return prisma.rentalFavorite.upsert({
+      where: { userId_rentalListingId: key },
+      create: key,
+      update: {},
+    });
+  }
+
+  async reportListing(entityId, reporterId, { reason, note = '' }) {
+    if (!['FRAUD', 'MISLEADING', 'INAPPROPRIATE', 'OTHER'].includes(reason)) {
+      throw new RentalValidationError('Choose a report reason.');
+    }
+    if (typeof note !== 'string' || note.length > 1000) {
+      throw new RentalValidationError('The note must be text of up to 1000 characters.');
+    }
+    const listing = await prisma.rentalListing.findFirst({
+      where: { id: entityId, status: { in: ['ACTIVE', 'BOOKED'] } },
+      select: { provider: { select: { userId: true } } },
+    });
+    if (!listing) throw new RentalNotFoundError('Rental unavailable.');
+    const reportedUserId = listing.provider.userId;
+    if (reportedUserId === reporterId) throw new RentalForbiddenError('You cannot report your own rental.');
+    const target = { entityType: 'RENTAL_LISTING', entityId, reporterId };
+    const existing = await prisma.report.findFirst({
+      where: { ...target, status: { in: ['PENDING', 'UNDER_REVIEW'] } },
+      select: { id: true },
+    });
+    if (existing) throw new RentalConflictError('Your report is already awaiting review.');
+    return prisma.report.create({
+      data: { ...target, reportedUserId, reasonType: reason, description: note.trim() },
+      select: { id: true, status: true },
+    });
+  }
+
   /**
    * Get rental listings owned by the authenticated user
    * @param {number} userId
@@ -903,13 +964,16 @@ class RentalService {
   }
 
   /**
-   * Get one ACTIVE rental listing with its details and physical assets
+   * Get one public rental listing with its details and physical assets
    * @param {number} id - positive whole number (validated by the controller)
-   * @returns {Object|null} the rental, or null when it does not exist or is not ACTIVE
+   * @param {number} [providerId] authenticated provider who may also view their own paused listing
+   * @returns {Object|null} the rental if visible to this viewer
    */
-  async getRentalById(id) {
+  async getRentalById(id, providerId) {
     const listing = await prisma.rentalListing.findFirst({
-      where: { id, status: 'ACTIVE' },
+      where: providerId
+        ? { id, OR: [{ status: { in: ['ACTIVE', 'BOOKED'] } }, { providerId, status: 'INACTIVE' }] }
+        : { id, status: { in: ['ACTIVE', 'BOOKED'] } },
       select: rentalDetailSelect,
     });
 
@@ -917,15 +981,15 @@ class RentalService {
   }
 
   /**
-   * Published reviews of the provider of an ACTIVE listing, newest first (reviews are left for the provider, not
-   * for one listing). Reviewers are shown by name and student / external type only: no email, id or contact.
+   * Published reviews of the provider of a public listing, newest first (reviews are left for the provider, not
+   * for one listing). Reviewers are shown by name, profile photo and student / external type: no email, id or contact.
    * @param {number} id - rental listing id
    * @param {{ limit: number }} options
-   * @returns {Promise<{ total: number, reviews: object[] } | null>} null when the listing is not found or not ACTIVE
+   * @returns {Promise<{ total: number, reviews: object[] } | null>} null when the listing is not found or hidden
    */
-  async getRentalReviews(id, { limit }) {
+  async getRentalReviews(id, { limit, offset = 0 }) {
     const listing = await prisma.rentalListing.findFirst({
-      where: { id, status: 'ACTIVE' },
+      where: { id, status: { in: ['ACTIVE', 'BOOKED'] } },
       select: { providerId: true },
     });
     if (!listing) return null;
@@ -941,9 +1005,10 @@ class RentalService {
           comment: true,
           transactionType: true,
           createdAt: true,
-          user: { select: { userProfile: { select: { fullName: true, userType: true } } } },
+          user: { select: { userProfile: { select: { fullName: true, userType: true, profilePictureUrl: true } } } },
         },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: offset,
         take: limit,
       }),
     ]);
@@ -953,6 +1018,7 @@ class RentalService {
       reviews: rows.map(({ user, ...review }) => ({
         ...review,
         reviewer: {
+          avatarUrl: user?.userProfile?.profilePictureUrl || null,
           name: user?.userProfile?.fullName?.trim() || 'UniMart user',
           userType: user?.userProfile?.userType ?? null,
         },
@@ -971,7 +1037,7 @@ class RentalService {
     // filter (instead of Prisma's cursor + skip: 1) keeps working when that rental was deleted or is no
     // longer ACTIVE: Prisma returns nothing for a missing cursor row, and skip: 1 would then drop a real rental.
     const listings = await prisma.rentalListing.findMany({
-      where: { status: 'ACTIVE', ...(cursor && { id: { lt: cursor } }) },
+      where: { status: { in: ['ACTIVE', 'BOOKED'] }, ...(cursor && { id: { lt: cursor } }) },
       select: rentalFeedSelect,
       orderBy: { id: 'desc' },
       take: limit + 1,

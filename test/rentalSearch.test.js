@@ -98,6 +98,7 @@ const unknown = (where, allowed, what) => {
 // Prisma scalar filter on one value: in / lt / lte / gt / gte (numbers, Decimals and Dates compared as Decimals)
 const toDecimal = (x) => (x instanceof Prisma.Decimal ? x : new Prisma.Decimal(x instanceof Date ? x.getTime() : String(x)));
 const cmp = (value, filter) => {
+  if (typeof filter === 'string') return value === filter;
   for (const [op, target] of Object.entries(filter)) {
     if (op === 'in') {
       if (!target.includes(value)) return false;
@@ -164,7 +165,7 @@ function listingMatches(r, w) {
     unknown(w.bookings, ['none'], 'listing.bookings');
     if (r.bookings.some((b) => bookingMatches(b, w.bookings.none))) return false;
   }
-  if (w.status !== undefined && r.status !== w.status) return false;
+  if (w.status !== undefined && !cmp(r.status, w.status)) return false;
   if (w.itemType !== undefined && r.itemType !== w.itemType) return false;
   if (w.categoryId !== undefined && r.categoryId !== w.categoryId) return false;
   if (w.id && !cmp(r.id, w.id)) return false;
@@ -261,6 +262,21 @@ const assetOf = (listingId, assetId) => rowOf(listingId).assets.find((a) => a.id
 
 // ================= API =================
 describe('GET /api/rentals/search: filters and response', () => {
+  test('a manually booked listing remains visible with zero bookable units', async () => {
+    rowOf(1).status = 'BOOKED';
+    const { body } = await search();
+    const booked = body.data.rentals.find(rental => rental.id === 1);
+    assert.equal(booked.status, 'BOOKED');
+    assert.equal(booked.search.availabilityBasis, 'BOOKED');
+    assert.equal(booked.search.availableAssets, 0);
+    const dates = await search({
+      startDate: new Date(Date.now() + 86400000).toISOString(),
+      endDate: new Date(Date.now() + 172800000).toISOString(),
+    });
+    assert.equal(dates.response.status, 200);
+    assert.ok(!sortedIds(dates.body).includes(1));
+  });
+
   test('no filters: every ACTIVE listing with a bookable asset, in the response format with pagination', async () => {
     const { response, body } = await search();
     assert.equal(response.status, 200);

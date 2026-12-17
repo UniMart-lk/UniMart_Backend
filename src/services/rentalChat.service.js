@@ -175,6 +175,7 @@ async function findConversationForUser(userId, conversationId) {
     where: {
       id: conversationId,
       itemType: 'RENTAL',
+      itemId: { gt: 0 },
       OR: [{ participantOneId: userId }, { participantTwoId: userId }],
     },
     select: { id: true, participantOneId: true, participantTwoId: true, itemId: true },

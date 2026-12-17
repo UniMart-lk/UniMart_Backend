@@ -150,6 +150,7 @@ const bookingInclude = {
         select: {
           fullName: true,
           profilePictureUrl: true,
+          dateOfBirth: true, userType: true, universityIdNumber: true, contactNumber: true,
           university: true,
           faculty: true,
         },
@@ -211,7 +212,8 @@ function formatBooking(booking) {
     formattedRenter = {
       id: user.id,
       email: user.email,
-      contactNumber: user.contactNumber,
+      contactNumber: user.userProfile?.contactNumber || user.contactNumber,
+      userType: user.userProfile?.userType,
       fullName: user.userProfile?.fullName || 'Student Renter',
       avatar: user.userProfile?.profilePictureUrl || null,
       university: user.userProfile?.university || null,
@@ -359,7 +361,7 @@ class BookingService {
    * Core Concurrency-Safe Booking Creation
    * Executes inside an atomic Prisma transaction to prevent double bookings.
    */
-  async createBookingWithConcurrencyLock({ userId, rentalListingId, startDate, endDate }) {
+  async createBookingWithConcurrencyLock({ userId, rentalListingId, startDate, endDate, selectedAddons, calendarDays = false, requestNote = null }) {
     const start = new Date(startDate);
     const end = new Date(endDate);
 
@@ -379,12 +381,16 @@ class BookingService {
 
     // Run atomically inside a transaction
     return await prisma.$transaction(async (tx) => {
+      // Serialize competing requests on the listing before checking the selected window.
+      await tx.$queryRaw`SELECT id FROM rental_listings WHERE id = ${rentalListingId} FOR UPDATE`;
       // 1. Fetch listing and lockable assets
       const listing = await tx.rentalListing.findUnique({
         where: { id: rentalListingId },
         include: {
           ...bookableAssetsInclude,
           provider: true,
+          vehicleDetail: { select: { specifications: true } },
+          equipmentDetail: { select: { specifications: true } },
         },
       });
 
@@ -460,13 +466,65 @@ class BookingService {
         }
       }
 
-      // 3. Calculate final total price
+      // 3. Calculate final total price (including validated optional add-ons if any)
+      // The mobile calendar charges both selected days. Keep the real pickup/return instants for conflicts.
+      const dayIndex = date => Math.floor((date.getTime() + 330 * 60000) / 86400000);
+      const inclusive = calendarDays && listing.rentalPeriod !== 'HOURLY';
+      const billingEnd = inclusive
+        ? new Date(start.getTime() + (dayIndex(end) - dayIndex(start) + 1) * 86400000)
+        : end;
       const priceInfo = calculateRentalPrice({
         rentalPrice: listing.rentalPrice,
         rentalPeriod: listing.rentalPeriod,
         startDate: start,
-        endDate: end,
+        endDate: billingEnd,
       });
+
+      const rawSpecs = listing.vehicleDetail?.specifications || listing.equipmentDetail?.specifications || '';
+      let listingMeta = null;
+      if (typeof rawSpecs === 'string' && rawSpecs.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawSpecs);
+          if (parsed && parsed.__unimartRentalMeta === 1) {
+            listingMeta = parsed;
+          }
+        } catch {
+          listingMeta = null;
+        }
+      }
+
+      const rentalDays = Math.max(1, Math.ceil((billingEnd.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)));
+      if (listingMeta) {
+        const minDays = Number.parseInt(listingMeta.minDays, 10);
+        const maxDays = Number.parseInt(listingMeta.maxDays, 10);
+        if (Number.isInteger(minDays) && minDays > 1 && rentalDays < minDays) {
+          throw new BookingValidationError(`Minimum rental duration for this item is ${minDays} days.`);
+        }
+        if (Number.isInteger(maxDays) && maxDays >= 1 && rentalDays > maxDays) {
+          throw new BookingValidationError(`Maximum rental duration for this item is ${maxDays} days.`);
+        }
+      }
+
+      let addonsTotal = 0;
+      if (Array.isArray(selectedAddons) && selectedAddons.length > 0 && listingMeta && Array.isArray(listingMeta.paidAddons)) {
+        for (const reqAddon of selectedAddons) {
+          const qty = Number.parseInt(reqAddon?.quantity, 10);
+          if (!Number.isInteger(qty) || qty <= 0) continue;
+          const matched = listingMeta.paidAddons.find(
+            (a) => (reqAddon.id && a.id === reqAddon.id) || (reqAddon.name && a.name === reqAddon.name)
+          );
+          if (!matched) {
+            throw new BookingValidationError(`Invalid rental add-on selected: ${reqAddon?.name || 'unknown'}.`);
+          }
+          const maxQty = Math.max(1, Number.parseInt(matched.maxQty, 10) || 1);
+          if (qty > maxQty) {
+            throw new BookingValidationError(`Maximum quantity for ${matched.name} is ${maxQty}.`);
+          }
+          addonsTotal += Number(matched.pricePerDay || 0) * qty * rentalDays;
+        }
+      }
+
+      const finalTotalPrice = Number((priceInfo.totalPrice + addonsTotal).toFixed(2));
 
       // 4. Create the booking atomically
       const bookingNumber = generateBookingNumber();
@@ -479,17 +537,23 @@ class BookingService {
           rentalAssetId: assignedAssetId,
           startDate: start,
           endDate: end,
-          totalPrice: priceInfo.totalPrice,
+          requestNote,
+          totalPrice: finalTotalPrice,
           status: 'PENDING',
         },
         include: bookingInclude,
       });
 
+      await tx.notification.create({ data: {
+        recipientId: listing.provider.userId, type: 'BOOKING_REQUEST', title: 'New rental request',
+        content: 'Review the request for ' + listing.title + ' (' + bookingNumber + ').',
+        referenceType: 'PROVIDER_BOOKING', referenceId: booking.id,
+      } });
       return {
         booking: formatBooking(booking),
         priceInfo,
       };
-    });
+    }, { timeout: 20000 });
   }
 
   /**
@@ -598,7 +662,16 @@ class BookingService {
       throw new ForbiddenError('You are not authorized to view this booking.');
     }
 
-    return formatBooking(booking);
+    const result = formatBooking(booking);
+    result.isProvider = isProvider;
+    if (isProvider && result.renter && ['PENDING', 'ACCEPTED'].includes(booking.status)) {
+      result.renter.dateOfBirth = booking.user.userProfile?.dateOfBirth;
+      result.renter.universityIdNumber = booking.user.userProfile?.universityIdNumber;
+    }
+    if (isRenter && booking.status === 'COMPLETED') {
+      result.canReview = !booking.reviewedAt;
+    }
+    return result;
   }
 
   /**
@@ -628,16 +701,9 @@ class BookingService {
       throw new ForbiddenError('You do not have permission to cancel this booking.');
     }
 
-    if (['CANCELLED', 'REJECTED'].includes(booking.status)) {
-      throw new BookingValidationError('This booking is already cancelled or rejected.');
-    }
-
-    if (booking.status === 'COMPLETED') {
-      throw new BookingValidationError('Cannot cancel a booking that has already been completed.');
-    }
-
+    if (booking.status !== 'PENDING') throw new BookingValidationError('Only pending requests can be cancelled.');
     const updatedBooking = await prisma.rentalBooking.update({
-      where: { id: Number(bookingId) },
+      where: { id: Number(bookingId), status: 'PENDING' },
       data: {
         status: 'CANCELLED',
         cancellationReason: cancellationReason || 'Cancelled by user.',
@@ -649,12 +715,12 @@ class BookingService {
   }
 
   /**
-   * Provider action: Accept or Reject a requested booking
+   * Provider actions for a booking, including the physical handover.
    */
   async updateBookingStatus({ bookingId, providerUserId, status }) {
     const normalizedStatus = status?.toUpperCase();
-    if (!['ACCEPTED', 'REJECTED', 'COMPLETED'].includes(normalizedStatus)) {
-      throw new BookingValidationError('Invalid status. Allowed values: ACCEPTED, REJECTED, COMPLETED.');
+    if (!['ACCEPTED', 'REJECTED', 'PICKUP', 'COMPLETED'].includes(normalizedStatus)) {
+      throw new BookingValidationError('Invalid status. Allowed values: ACCEPTED, REJECTED, PICKUP, COMPLETED.');
     }
 
     const booking = await prisma.rentalBooking.findUnique({
@@ -677,19 +743,66 @@ class BookingService {
       throw new ForbiddenError('Only the provider of this rental listing can update this booking status.');
     }
 
-    if (booking.status === 'CANCELLED') {
-      throw new BookingValidationError('Cannot update a booking that was already cancelled by the student.');
-    }
+    const pickup = normalizedStatus === 'PICKUP';
+    const completed = normalizedStatus === 'COMPLETED';
+    const accepting = normalizedStatus === 'ACCEPTED';
+    const expected = pickup || completed ? 'ACCEPTED' : 'PENDING';
+    if (booking.status !== expected) throw new BookingValidationError('This request has already changed.');
+    if (pickup && booking.pickedUpAt) throw new BookingValidationError('Pickup is already confirmed.');
+    if (completed && !booking.pickedUpAt) throw new BookingValidationError('Confirm pickup before completing this rental.');
 
-    const updatedBooking = await prisma.rentalBooking.update({
-      where: { id: Number(bookingId) },
-      data: {
-        status: normalizedStatus,
-      },
-      include: bookingInclude,
-    });
-
-    return formatBooking(updatedBooking);
+    return prisma.$transaction(async tx => {
+      const now = new Date();
+      const changed = await tx.rentalBooking.updateMany({
+        where: {
+          id: booking.id, status: expected,
+          ...(pickup && { pickedUpAt: null }),
+          ...(completed && { pickedUpAt: { not: null } }),
+        },
+        data: pickup
+          ? { pickedUpAt: now, approvedAt: booking.approvedAt ?? booking.updatedAt }
+          : { status: normalizedStatus, ...(accepting && { approvedAt: now }) },
+      });
+      if (!changed.count) throw new BookingValidationError('This request has already changed.');
+      const id = booking.rentalListingId;
+      if (pickup) {
+        const date = now.toLocaleString('en-GB', { timeZone: 'Asia/Colombo', dateStyle: 'medium', timeStyle: 'short' });
+        await tx.notification.create({ data: {
+          recipientId: booking.userId, type: 'BOOKING_UPDATE', referenceId: booking.id,
+          referenceType: 'RENTER_BOOKING', title: 'Pickup date confirmed',
+          content: 'Your provider confirmed pickup of ' + booking.rentalListing.title + ' on ' + date + ' (Sri Lanka time).',
+        } });
+        return formatBooking(await tx.rentalBooking.findUnique({ where: { id: booking.id }, include: bookingInclude }));
+      }
+      if (accepting) {
+        const reserved = await tx.rentalListing.updateMany({
+          where: { id, status: 'ACTIVE', providerId: booking.rentalListing.providerId },
+          data: { status: 'BOOKED' },
+        });
+        if (!reserved.count) throw new BookingValidationError('This listing is no longer available.');
+        const overlap = { startDate: { lt: booking.endDate }, endDate: { gt: booking.startDate } };
+        const conflict = await tx.rentalBooking.findFirst({
+          where: { rentalListingId: id, status: 'ACCEPTED', id: { not: booking.id }, ...overlap },
+        });
+        const blocked = booking.rentalAssetId && await tx.rentalAssetBlackout.findFirst({
+          where: { rentalAssetId: booking.rentalAssetId, ...overlap },
+        });
+        if (conflict || blocked) throw new BookingValidationError('The selected dates are no longer available.');
+      } else if (completed) {
+        await tx.rentalListing.updateMany({
+          where: { id, status: 'BOOKED', bookings: { none: { status: 'ACCEPTED' } } },
+          data: { status: 'ACTIVE' },
+        });
+      }
+      await tx.notification.create({ data: {
+        recipientId: booking.userId, type: 'BOOKING_UPDATE', referenceId: booking.id,
+        referenceType: completed ? 'BOOKING_REVIEW' : 'RENTER_BOOKING',
+        title: completed ? 'Rate your rental' : accepting ? 'Rental approved' : 'Rental rejected',
+        content: completed ? 'Review the provider and rental item for ' + booking.rentalListing.title
+          : booking.rentalListing.title + ' request was ' + (accepting ? 'approved.' : 'rejected.'),
+      } });
+      return formatBooking(await tx.rentalBooking.findUnique({ where: { id: booking.id }, include: bookingInclude }));
+    }, { timeout: 20000 });
   }
 }
 

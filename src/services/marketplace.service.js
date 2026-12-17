@@ -530,6 +530,25 @@ class MarketplaceService {
    * @param {number} userId
    * @returns {Array}
    */
+  async getPurchases(userId) {
+    const items = await prisma.marketplaceProduct.findMany({
+      where: { buyerId: userId, status: 'SOLD' },
+      orderBy: [{ soldAt: 'desc' }, { id: 'desc' }],
+      select: {
+        id: true, title: true, price: true, soldAt: true,
+        provider: { select: { displayName: true } },
+        images: {
+          orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+          take: 1, select: { imageUrl: true },
+        },
+      },
+    });
+    return items.map(item => ({
+      id: item.id, title: item.title, price: Number(item.price), soldAt: item.soldAt,
+      seller: item.provider?.displayName, image: item.images?.[0]?.imageUrl ?? null,
+    }));
+  }
+
   async getMyListings(userId) {
     const provider = await prisma.providerProfile.findUnique({
       where: { userId },
@@ -722,6 +741,10 @@ class MarketplaceService {
     const normalizedStatus =
       status?.toUpperCase() === 'SOLD' ? 'SOLD' : 'AVAILABLE';
 
+    if (normalizedStatus === 'SOLD' && product.status === 'SOLD') {
+      throw new Error('This product has already been sold.');
+    }
+
     let resolvedBuyerId = null;
     if (normalizedStatus === 'SOLD' && buyerId !== undefined && buyerId !== null) {
       const numericBuyerId = Number(buyerId);
@@ -752,20 +775,20 @@ class MarketplaceService {
       resolvedBuyerId = numericBuyerId;
     }
 
-    const updated = await prisma.marketplaceProduct.update({
-      where: { id, status: product.status },
-      data: {
-        status: normalizedStatus,
-        buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
-        soldAt: normalizedStatus === 'SOLD' ? new Date() : null,
-      },
-      select: marketplaceProductSelect,
-    });
+    const { updated, reviewNotification } = await prisma.$transaction(async tx => {
+      const updated = await tx.marketplaceProduct.update({
+        where: { id, status: product.status },
+        data: {
+          status: normalizedStatus,
+          buyerId: normalizedStatus === 'SOLD' ? resolvedBuyerId : null,
+          soldAt: normalizedStatus === 'SOLD' ? new Date() : null,
+        },
+        select: marketplaceProductSelect,
+      });
 
-    let reviewNotification = null;
-    if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
-      try {
-        reviewNotification = await prisma.notification.create({
+      let reviewNotification = null;
+      if (normalizedStatus === 'SOLD' && resolvedBuyerId) {
+        reviewNotification = await tx.notification.create({
           data: {
             recipientId: resolvedBuyerId,
             type: 'SYSTEM',
@@ -775,10 +798,9 @@ class MarketplaceService {
             referenceId: product.id,
           },
         });
-      } catch (error) {
-        console.warn('Notification create warning:', error.message);
       }
-    }
+      return { updated, reviewNotification };
+    });
 
     return {
       ...toDetailedProduct(updated),

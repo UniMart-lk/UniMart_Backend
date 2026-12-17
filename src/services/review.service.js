@@ -6,7 +6,7 @@ function reviewError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
 }
 
-async function refreshRating(tx, providerId) {
+export async function refreshRating(tx, providerId) {
   const stats = await tx.review.aggregate({
     where: { providerId, status: 'PUBLISHED' },
     _avg: { rating: true },
@@ -21,6 +21,41 @@ async function refreshRating(tx, providerId) {
 }
 
 class ReviewService {
+  async reviewRental(userId, bookingId, { rating, comment = '' }) {
+    if (!Number.isInteger(bookingId) || bookingId < 1 || !Number.isInteger(rating) ||
+        rating < 1 || rating > 5 || typeof comment !== 'string' || comment.length > 1000) {
+      throw reviewError(400, 'Check your rating and comment.');
+    }
+    return prisma.$transaction(async tx => {
+      const booking = await tx.rentalBooking.findFirst({
+        where: { id: bookingId, userId, status: 'COMPLETED' },
+        select: { updatedAt: true, rentalListingId: true, rentalListing: { select: {
+          providerId: true, provider: { select: { userId: true } }, title: true,
+        } } },
+      });
+      if (!booking) throw reviewError(403, 'Only the renter can review a completed booking.');
+      const { providerId, provider, title } = booking.rentalListing;
+      await tx.$queryRaw`SELECT id FROM provider_profiles WHERE id = ${providerId} FOR UPDATE`;
+      // Keep the booking consumed even if a moderator permanently deletes the review.
+      const claimed = await tx.rentalBooking.updateMany({
+        where: { id: bookingId, userId, status: 'COMPLETED', reviewedAt: null },
+        data: { reviewedAt: new Date(), updatedAt: booking.updatedAt },
+      });
+      if (!claimed.count) throw reviewError(409, 'You already reviewed this booking.');
+      const review = await tx.review.create({ data: {
+        userId, providerId, transactionType: 'RENTAL', transactionId: bookingId,
+        rentalListingId: booking.rentalListingId,
+        rating, comment: comment.trim() || null,
+      } });
+      await refreshRating(tx, providerId);
+      await tx.notification.create({ data: {
+        recipientId: provider.userId, type: 'SYSTEM', title: 'New rental review',
+        content: 'You received a review for ' + title, referenceType: 'RENTAL', referenceId: booking.rentalListingId,
+      } });
+      return review;
+    }, { timeout: 20000 });
+  }
+
   async listForAdmin({ type = 'MARKETPLACE', listingId, rating, status, page = '1' }) {
     const positiveId = value => /^[1-9]\d*$/.test(value) && Number(value) <= 2147483647;
     if (!['MARKETPLACE', 'RENTAL'].includes(type) ||
@@ -30,16 +65,17 @@ class ReviewService {
       throw reviewError(400, 'Invalid review filters.');
     }
     const where = { transactionType: type };
-    if (listingId) where.transactionId = Number(listingId);
+    const listingField = type === 'RENTAL' ? 'rentalListingId' : 'transactionId';
+    if (listingId) where[listingField] = Number(listingId);
     if (rating) where.rating = Number(rating);
     if (status) where.status = status;
 
     // Keep the listing selector independent of the current rating, status and page.
     const [total, groups] = await Promise.all([
       prisma.review.count({ where }),
-      prisma.review.groupBy({ by: ['transactionId'], where: { transactionType: type } }),
+      prisma.review.groupBy({ by: [listingField], where: { transactionType: type } }),
     ]);
-    const ids = groups.map(group => group.transactionId);
+    const ids = groups.map(group => group[listingField]).filter(Number.isInteger);
     const limit = 6;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const current = Math.min(Number(page), totalPages);
@@ -50,7 +86,7 @@ class ReviewService {
         where, take: limit, skip: (current - 1) * limit,
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         select: {
-          id: true, transactionId: true, rating: true, comment: true, status: true,
+          id: true, transactionId: true, rentalListingId: true, rating: true, comment: true, status: true,
           createdAt: true, updatedAt: true,
           user: { select: { email: true, userProfile: { select: { fullName: true } } } },
           provider: { select: { displayName: true } },

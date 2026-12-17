@@ -172,6 +172,7 @@ class ProviderController {
               comment: true,
               transactionType: true,
               transactionId: true,
+              rentalListingId: true,
               createdAt: true,
               user: {
                 select: {
@@ -209,7 +210,7 @@ class ProviderController {
         .map((review) => review.transactionId);
       const rentalIds = provider.reviewsReceived
         .filter((review) => review.transactionType === 'RENTAL')
-        .map((review) => review.transactionId);
+        .map((review) => review.rentalListingId).filter(Number.isInteger);
       const [products, rentals] = await Promise.all([
         marketplaceIds.length
           ? prisma.marketplaceProduct.findMany({
@@ -244,7 +245,7 @@ class ProviderController {
           comment: review.comment || '',
           verified: true,
           transactionType: review.transactionType,
-          itemName: itemTitles.get(review.transactionId) || (isRental ? 'Rental' : 'Marketplace item'),
+          itemName: itemTitles.get(isRental ? review.rentalListingId : review.transactionId) || (isRental ? 'Rental' : 'Marketplace item'),
         };
       });
       const averageRating = reviews.length

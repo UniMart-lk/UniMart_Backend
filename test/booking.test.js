@@ -23,8 +23,8 @@ const REQ = { start: '2030-06-10T09:00:00.000Z', end: '2030-06-12T09:00:00.000Z'
 
 // ---------- users ----------
 const users = {
-  1: { id: 1, email: 'owner@campus.ac.lk', passwordHash: 'x', role: 'PROVIDER', status: 'ACTIVE', userProfile: null, providerProfile: { id: 7, userId: 1 } },
-  2: { id: 2, email: 'renter@campus.ac.lk', passwordHash: 'x', role: 'USER', status: 'ACTIVE', userProfile: null, providerProfile: null },
+  1: { id: 1, email: 'owner@campus.ac.lk', passwordHash: 'x', role: 'PROVIDER', status: 'ACTIVE', userProfile: { isCompleted: true }, providerProfile: { id: 7, userId: 1 } },
+  2: { id: 2, email: 'renter@campus.ac.lk', passwordHash: 'x', role: 'USER', status: 'ACTIVE', userProfile: { isCompleted: true }, providerProfile: null },
 };
 const tokenFor = (userId) => jwt.sign({ id: userId }, process.env.JWT_SECRET || 'unimart_default_jwt_secret', { expiresIn: '1h' });
 
@@ -119,10 +119,10 @@ function findListing(client, args) {
   calls.push([`${client}:rentalListing.findUnique`, args]);
   unknown(args, ['where', 'include'], 'listing argument');
   unknown(args.where, ['id'], 'listing filter');
-  unknown(args.include, ['assets', '_count', 'provider'], 'listing include');
+  unknown(args.include, ['assets', '_count', 'provider', 'vehicleDetail', 'equipmentDetail'], 'listing include');
   const row = listings[args.where.id];
   if (!row) return null;
-  const { provider, ...listing } = row;
+  const { provider, vehicleDetail, equipmentDetail, ...listing } = row;
   const out = { ...listing };
   const inc = args.include ?? {};
   if (inc.assets) {
@@ -142,6 +142,15 @@ function findListing(client, args) {
   if (inc.provider) {
     assert.equal(inc.provider, true);
     out.provider = { ...provider };
+  }
+  for (const detailName of ['vehicleDetail', 'equipmentDetail']) {
+    if (!inc[detailName]) continue;
+    unknown(inc[detailName], ['select'], `${detailName} include`);
+    unknown(inc[detailName].select, ['specifications'], `${detailName} select`);
+    out[detailName] = pickSelected(
+      detailName === 'vehicleDetail' ? vehicleDetail : equipmentDetail,
+      inc[detailName].select
+    );
   }
   return out;
 }
@@ -177,6 +186,12 @@ async function fakeTransaction(fn) {
   calls.push(['$transaction']);
   let staged = [...bookings];
   const tx = {
+    $queryRaw: async (parts, id) => {
+      assert.match(parts.join('?'), /FROM rental_listings WHERE id = \? FOR UPDATE/);
+      assert.ok(Number.isInteger(id));
+      return [];
+    },
+    notification: { create: async ({ data }) => { assert.equal(data.type, 'BOOKING_REQUEST'); } },
     rentalListing: { findUnique: async (args) => findListing('tx', args) },
     rentalBooking: {
       findMany: async (args) => findOverlappingBookings('tx', args, staged),
@@ -184,7 +199,7 @@ async function fakeTransaction(fn) {
         calls.push(['tx:rentalBooking.create', data]);
         assert.ok(include, 'create returns the booking include');
         if (failCreateWith) throw failCreateWith;
-        unknown(data, ['bookingNumber', 'userId', 'rentalListingId', 'rentalAssetId', 'startDate', 'endDate', 'totalPrice', 'status'], 'booking data');
+        unknown(data, ['bookingNumber', 'userId', 'rentalListingId', 'rentalAssetId', 'startDate', 'endDate', 'totalPrice', 'status', 'requestNote'], 'booking data');
         const row = { id: nextBookingId++, ...data, createdAt: new Date(), updatedAt: new Date() };
         staged = [...staged, row];
         createIncludes.push(include);
@@ -244,7 +259,7 @@ const book = async (rentalListingId, window = REQ, token = tokenFor(2)) => {
   const response = await fetch(`${baseUrl}/api/bookings`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ rentalListingId, startDate: window.start, endDate: window.end }),
+    body: JSON.stringify({ rentalListingId, startDate: window.start, endDate: window.end, requestNote: window.note, calendarDays: window.calendarDays }),
   });
   return { response, body: await response.json() };
 };
@@ -614,4 +629,19 @@ describe('booking response mapping uses real schema fields', () => {
       'rentalPeriod', 'rentalPrice', 'status', 'title', 'vehicleDetail',
     ]);
   });
+});
+
+test('incomplete profiles cannot submit requests', async () => {
+  users[2].userProfile.isCompleted = false;
+  try {
+    assert.equal((await book(40)).response.status, 403);
+    assert.equal(bookings.length, 0);
+  } finally { users[2].userProfile.isCompleted = true; }
+});
+
+test('calendar bookings include the last day and a bounded renter note', async () => {
+  assert.equal((await book(40, { ...REQ, note: 'x'.repeat(201) })).response.status, 400);
+  const { body } = await book(40, { ...REQ, calendarDays: true, note: ' Early pickup? ' });
+  assert.equal(body.data.booking.totalPrice, 3000);
+  assert.equal(body.data.booking.requestNote, 'Early pickup?');
 });

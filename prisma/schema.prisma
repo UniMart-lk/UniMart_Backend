@@ -80,6 +80,7 @@ enum RentalListingStatus {
   ACTIVE
   INACTIVE
   DEACTIVATED
+  BOOKED
 }
 
 enum AssetStatus {
@@ -184,6 +185,7 @@ model User {
   notifications        Notification[]
   purchasedProducts    MarketplaceProduct[] @relation("MarketplaceBuyer")
   favoriteProducts     MarketplaceFavorite[]
+  favoriteRentals      RentalFavorite[]
   blocksMade           UserBlock[]           @relation("BlockMadeBy")
   blockedBy            UserBlock[]           @relation("BlockedUser")
   rentalChatMutes      RentalChatMute[]
@@ -343,6 +345,19 @@ model ProductImage {
 // RENTAL MARKETPLACE & ASSETS
 // --------------------------------------------------------
 
+model RentalFavorite {
+  userId          Int      @map("user_id")
+  rentalListingId Int      @map("rental_listing_id")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listing RentalListing @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
+
+  @@id([userId, rentalListingId])
+  @@index([rentalListingId])
+  @@map("rental_favorites")
+}
+
 model RentalListing {
   id           Int                 @id @default(autoincrement())
   providerId   Int                 @map("provider_id")
@@ -366,6 +381,7 @@ model RentalListing {
   equipmentDetail RentalEquipmentDetail?
   bookings        RentalBooking[]
   terms           RentalListingTerms?
+  favorites       RentalFavorite[]
 
   @@index([providerId])
   @@index([categoryId])
@@ -478,6 +494,10 @@ model RentalBooking {
   totalPrice         Decimal       @map("total_price") @db.Decimal(10, 2)
   status             BookingStatus @default(PENDING)
   cancellationReason String?       @map("cancellation_reason") @db.Text
+  approvedAt         DateTime?     @map("approved_at")
+  reviewedAt         DateTime?     @map("reviewed_at")
+  pickedUpAt         DateTime?     @map("picked_up_at")
+  requestNote        String?       @map("request_note") @db.VarChar(200)
   userDetailsPdfUrl  String?       @map("user_details_pdf_url") @db.VarChar(500)
   createdAt          DateTime      @default(now()) @map("created_at")
   updatedAt          DateTime      @updatedAt @map("updated_at")
@@ -552,7 +572,9 @@ model Review {
   userId          Int             @map("user_id")
   providerId      Int             @map("provider_id")
   transactionType TransactionType @map("transaction_type")
+  /// Product ID for marketplace reviews, booking ID for rental reviews.
   transactionId   Int             @map("transaction_id")
+  rentalListingId Int?            @map("rental_listing_id")
   rating          Int             @db.TinyInt
   comment         String?         @db.Text
   status          ReviewStatus    @default(PUBLISHED)
