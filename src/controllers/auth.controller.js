@@ -2,12 +2,13 @@ import authService from '../services/auth.service.js';
 import { evidenceLink } from '../services/verificationStorage.service.js';
 
 function loginErrorResponse(error, context) {
-  const isPoolTimeout =
-    error.code === 'P2024' ||
-    /timed out fetching a new connection from the connection pool/i.test(error.message || '');
+  const isDatabaseUnavailable =
+    ['P1001', 'P1002', 'P1008', 'P2024'].includes(error.code) ||
+    error.name === 'PrismaClientInitializationError' ||
+    /timed out fetching a new connection from the connection pool|can't reach database server/i.test(error.message || '');
 
-  if (isPoolTimeout) {
-    console.warn(`${context}: Prisma connection pool is saturated.`);
+  if (isDatabaseUnavailable) {
+    console.warn(`${context}: database connection is unavailable (${error.code || error.name}).`);
     return {
       statusCode: 503,
       message: 'Login is temporarily unavailable. Please try again shortly.',
