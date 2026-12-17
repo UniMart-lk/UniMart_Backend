@@ -4,7 +4,6 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
     "test": "node --test",
@@ -24,7 +23,7 @@
   "homepage": "https://github.com/UniMart-lk/UniMart_Backend#readme",
   "dependencies": {
     "@prisma/client": "^5.22.0",
-    "@supabase/supabase-js": "^2.120.0",
+    "@supabase/supabase-js": "^2.120.1",
     "bcryptjs": "^3.0.3",
     "compression": "^1.8.2",
     "cors": "^2.8.6",

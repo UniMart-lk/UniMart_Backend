@@ -64,22 +64,9 @@ function enrichListing(
     : [];
 
   const totalAssets = assets.length;
-<<<<<<< HEAD
 
-  const availableAssets =
-    listing.status === 'BOOKED'
-      ? 0
-      : assets.filter(
-          (a) => a.status === 'AVAILABLE'
-        ).length;
-
-  const reports =
-    reportsByListing.get(listing.id) || [];
-
-=======
   const availableAssets = listing.status === 'BOOKED' ? 0 : assets.filter((a) => a.status === 'AVAILABLE').length;
   const reports = reportsByListing.get(listing.id) || [];
->>>>>>> 90e82ccaca04e6bd724314e4386711fb62a3498b
   const openReportsCount = reports.filter((r) =>
     ['PENDING', 'UNDER_REVIEW'].includes(r.status)
   ).length;
@@ -993,106 +980,7 @@ export async function bulkDeleteAdminRentalListings(
       });
     }
 
-<<<<<<< HEAD
-    const ids = parseListingIds(rawIds);
 
-    if (ids === null) {
-      return invalidRequest(
-        res,
-        'All rental listing IDs must be valid.'
-      );
-    }
-
-    const note = parseNote(req.body?.note);
-
-    if (note === null) {
-      return invalidRequest(
-        res,
-        'Admin notes must not exceed 1000 characters.'
-      );
-    }
-
-    const result = await prisma.$transaction(
-      async (tx) => {
-        const listings =
-          await tx.rentalListing.findMany({
-            where: {
-              id: { in: ids },
-            },
-
-            select: {
-              id: true,
-              title: true,
-
-              provider: {
-                select: { userId: true },
-              },
-            },
-          });
-
-        const listingIds = listings.map(
-          (item) => item.id
-        );
-
-        // Preserve all booking history.
-        // The database foreign key rejects deletion
-        // when a listing has existing bookings.
-        const deleted =
-          await tx.rentalListing.deleteMany({
-            where: {
-              id: { in: listingIds },
-            },
-          });
-
-        if (deleted.count !== listings.length) {
-          throw Object.assign(
-            new Error(
-              'Rental listings changed. Please retry.'
-            ),
-            { statusCode: 409 }
-          );
-        }
-
-        const notifications = listings.map(
-          (item) => ({
-            recipientId: item.provider.userId,
-            type: 'SYSTEM',
-            title: 'Rental listing removed',
-
-            content:
-              `Your rental listing "${item.title}" was removed by UniMart administration.${
-                note ? '\nReason: ' + note : ''
-              }`,
-
-            referenceType: 'ADMIN_NOTICE',
-          })
-        );
-
-        if (notifications.length) {
-          await tx.notification.createMany({
-            data: notifications,
-          });
-        }
-
-        return {
-          count: deleted.count,
-
-          recipients: [
-            ...new Set(
-              notifications.map(
-                (n) => n.recipientId
-              )
-            ),
-          ],
-        };
-      },
-
-      {
-        timeout: 20000,
-        maxWait: 5000,
-      }
-    );
-=======
     const result = await prisma.$transaction(async (tx) => {
       const listings = await tx.rentalListing.findMany({
         where: { id: { in: ids } },
@@ -1113,20 +1001,13 @@ export async function bulkDeleteAdminRentalListings(
       if (notifications.length) await tx.notification.createMany({ data: notifications });
       return { count: deleted.count, recipients: [...new Set(notifications.map(n => n.recipientId))] };
     }, { timeout: 20000, maxWait: 5000 });
->>>>>>> 90e82ccaca04e6bd724314e4386711fb62a3498b
+
 
     const io = req.app.get('io');
 
     if (io) {
-<<<<<<< HEAD
-      result.recipients.forEach((id) =>
-        io.to(`user:${id}`).emit(
-          'notifications:changed'
-        )
-      );
-=======
+
       result.recipients.forEach(id => io.to(`user:${id}`).emit('notifications:changed'));
->>>>>>> 90e82ccaca04e6bd724314e4386711fb62a3498b
     }
 
     return res.status(200).json({
