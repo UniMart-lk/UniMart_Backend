@@ -108,16 +108,66 @@ function availabilityValue(from, until, now) {
   return { availableFrom: from, availableUntil: until, blackouts, reason: AVAILABILITY_BLACKOUT_REASON };
 }
 
+function blockedDatesValue(blockedDates, now) {
+  if (blockedDates === undefined || blockedDates === null) return null;
+  if (!Array.isArray(blockedDates)) {
+    throw new RentalValidationError('blockedDates must be an array of YYYY-MM-DD dates.');
+  }
+  if (blockedDates.length === 0) return null;
+  if (blockedDates.length > AVAILABILITY_MAX_DAYS_AHEAD) {
+    throw new RentalValidationError(`You can block at most ${AVAILABILITY_MAX_DAYS_AHEAD} dates at once.`);
+  }
+
+  const today = startOfUtcDay(now);
+  const maxDate = new Date(today.getTime() + AVAILABILITY_MAX_DAYS_AHEAD * DAY_MS);
+  const uniqueDates = new Map();
+
+  for (const raw of blockedDates) {
+    const dt = dateOnlyValue(raw, 'Blocked date');
+    if (dt < today) continue; // Ignore past dates gracefully
+    if (dt > maxDate) {
+      throw new RentalValidationError(`Blocked dates must be within ${AVAILABILITY_MAX_DAYS_AHEAD} days from today.`);
+    }
+    uniqueDates.set(raw, dt);
+  }
+
+  const sorted = Array.from(uniqueDates.entries()).sort((a, b) => a[1].getTime() - b[1].getTime());
+  if (sorted.length === 0) return null;
+
+  const blackouts = [];
+  let rangeStart = sorted[0][1];
+  let rangePrev = sorted[0][1];
+
+  for (let i = 1; i < sorted.length; i += 1) {
+    const current = sorted[i][1];
+    const diffDays = Math.round((current.getTime() - rangePrev.getTime()) / DAY_MS);
+    if (diffDays === 1) {
+      rangePrev = current;
+    } else {
+      blackouts.push({ startDate: rangeStart, endDate: new Date(rangePrev.getTime() + DAY_MS) });
+      rangeStart = current;
+      rangePrev = current;
+    }
+  }
+  blackouts.push({ startDate: rangeStart, endDate: new Date(rangePrev.getTime() + DAY_MS) });
+
+  return {
+    blackouts,
+    reason: 'Blocked by provider when listing was created',
+  };
+}
+
 /**
  * Validate the Add Rental extras of a create-rental body
  * @returns {{ images: string[], securityDeposit: string|null, availability: object|null }}
  */
 export function validateListingExtras(body, userId, now = new Date()) {
   const source = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const blocked = blockedDatesValue(source.blockedDates, now);
   return {
     images: imagesValue(source.images, userId),
     securityDeposit: securityDepositValue(source.securityDeposit),
-    availability: availabilityValue(source.availableFrom, source.availableUntil, now),
+    availability: blocked || availabilityValue(source.availableFrom, source.availableUntil, now),
   };
 }
 
