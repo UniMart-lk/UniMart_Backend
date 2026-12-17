@@ -982,12 +982,12 @@ class RentalService {
 
   /**
    * Published reviews of the provider of a public listing, newest first (reviews are left for the provider, not
-   * for one listing). Reviewers are shown by name and student / external type only: no email, id or contact.
+   * for one listing). Reviewers are shown by name, profile photo and student / external type: no email, id or contact.
    * @param {number} id - rental listing id
    * @param {{ limit: number }} options
    * @returns {Promise<{ total: number, reviews: object[] } | null>} null when the listing is not found or hidden
    */
-  async getRentalReviews(id, { limit }) {
+  async getRentalReviews(id, { limit, offset = 0 }) {
     const listing = await prisma.rentalListing.findFirst({
       where: { id, status: { in: ['ACTIVE', 'BOOKED'] } },
       select: { providerId: true },
@@ -1005,9 +1005,10 @@ class RentalService {
           comment: true,
           transactionType: true,
           createdAt: true,
-          user: { select: { userProfile: { select: { fullName: true, userType: true } } } },
+          user: { select: { userProfile: { select: { fullName: true, userType: true, profilePictureUrl: true } } } },
         },
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: offset,
         take: limit,
       }),
     ]);
@@ -1017,6 +1018,7 @@ class RentalService {
       reviews: rows.map(({ user, ...review }) => ({
         ...review,
         reviewer: {
+          avatarUrl: user?.userProfile?.profilePictureUrl || null,
           name: user?.userProfile?.fullName?.trim() || 'UniMart user',
           userType: user?.userProfile?.userType ?? null,
         },

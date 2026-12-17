@@ -486,7 +486,11 @@ class RentalController {
         limit = Number(rawLimit);
       }
 
-      const result = await rentalService.getRentalReviews(id, { limit });
+      const offset = req.query.offset ?? '0';
+      if (typeof offset !== 'string' || !/^\d+$/.test(offset) || !Number.isSafeInteger(Number(offset))) {
+        return res.status(400).json({ status: 'error', message: 'Invalid review offset.' });
+      }
+      const result = await rentalService.getRentalReviews(id, { limit, offset: Number(offset) });
       if (!result) {
         return res.status(404).json({
           status: 'error',
