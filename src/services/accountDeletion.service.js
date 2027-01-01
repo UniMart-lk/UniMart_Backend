@@ -41,14 +41,8 @@ export async function deleteAccounts(requestedIds, actorId, cleanup = cleanupDel
     });
 
     // Logical references have no FK. IDs can overlap across different types.
-    await tx.notification.deleteMany({ where: { OR: [
-      { referenceType: { in: ['CHAT', 'RENTAL_CHAT'] }, referenceId: { in: chats } },
-      { referenceType: { in: ['PROVIDER_BOOKING', 'RENTER_BOOKING', 'BOOKING_REVIEW'] }, referenceId: { in: ids(bookings) } },
-      { referenceType: 'MARKETPLACE', referenceId: { in: products } },
-      { referenceType: 'RENTAL', referenceId: { in: rentals } },
-      { referenceType: 'PROVIDER_PROFILE', referenceId: providers },
-    ] } });
-    await tx.report.deleteMany({ where: { OR: [
+    const reportWhere = { OR: [
+      { reporterId: accounts },
       { reportedUserId: accounts },
       { entityType: 'USER', entityId: accounts },
       { entityType: 'PROVIDER', entityId: providers },
@@ -56,7 +50,22 @@ export async function deleteAccounts(requestedIds, actorId, cleanup = cleanupDel
       { entityType: 'RENTAL_LISTING', entityId: { in: rentals } },
       { entityType: 'MESSAGE', entityId: { in: messages } },
       { entityType: 'REVIEW', entityId: { in: ids(reviews) } },
+    ] };
+    const reports = await tx.report.findMany({ where: reportWhere, select: { id: true } });
+
+    await tx.notification.deleteMany({ where: { OR: [
+      { referenceType: { in: ['ADMIN_USER', 'ADMIN_PROVIDER'] }, referenceId: accounts },
+      { referenceType: 'ADMIN_PRODUCT', referenceId: { in: products } },
+      { referenceType: 'ADMIN_RENTAL', referenceId: { in: rentals } },
+      { referenceType: { in: ['ADMIN_PRODUCT_REVIEW', 'ADMIN_RENTAL_REVIEW'] }, referenceId: { in: ids(reviews) } },
+      { referenceType: { in: ['ADMIN_PRODUCT_REPORT', 'ADMIN_RENTAL_REPORT', 'ADMIN_CHAT_REPORT'] }, referenceId: { in: ids(reports) } },
+      { referenceType: { in: ['CHAT', 'RENTAL_CHAT'] }, referenceId: { in: chats } },
+      { referenceType: { in: ['PROVIDER_BOOKING', 'RENTER_BOOKING', 'BOOKING_REVIEW'] }, referenceId: { in: ids(bookings) } },
+      { referenceType: 'MARKETPLACE', referenceId: { in: products } },
+      { referenceType: 'RENTAL', referenceId: { in: rentals } },
+      { referenceType: 'PROVIDER_PROFILE', referenceId: providers },
     ] } });
+    await tx.report.deleteMany({ where: reportWhere });
 
     if (bookings.length) {
       await tx.rentalBooking.deleteMany({ where: { id: { in: ids(bookings) } } });

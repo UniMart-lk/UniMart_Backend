@@ -5,7 +5,9 @@ class HomeController {
     try {
       const userId = req.user?.id || null;
       const limit = req.query.limit ? Math.min(Math.max(Number(req.query.limit) || 10, 1), 50) : 10;
-      const feed = await homeService.getHomeFeed(userId, { limit });
+      const feed = await homeService.getHomeFeed(userId, {
+        limit, authenticatedUser: req.user, includeStats: req.query.includeStats !== 'false',
+      });
       return res.status(200).json({ status: 'success', data: feed });
     } catch (error) {
       console.error('Failed to load home feed:', error);
@@ -44,7 +46,7 @@ class HomeController {
       if (!userId) {
         return res.status(401).json({ status: 'error', message: 'Authentication required' });
       }
-      const summary = await homeService.getUserSummary(userId);
+      const summary = await homeService.getUserSummary(userId, req.user);
       return res.status(200).json({
         status: 'success',
         data: {

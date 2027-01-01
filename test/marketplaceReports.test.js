@@ -7,6 +7,10 @@ import admin from '../src/controllers/admin.controller.js';
 import { listMarketplaceReports, submitReport, reviewReport } from '../src/controllers/marketplaceReports.controller.js';
 
 function fixture(t, status = 'AVAILABLE') {
+  const alerts = [];
+  const execute = prisma.$executeRaw;
+  prisma.$executeRaw = async (...params) => alerts.push(params.slice(-2));
+  t.after(() => { prisma.$executeRaw = execute; });
   const product = { id: 5, title: 'Desk', status, provider: { userId: 3 } };
   const reports = [];
   const notifications = [];
@@ -18,7 +22,7 @@ function fixture(t, status = 'AVAILABLE') {
     },
     report: {
       findFirst: async ({ where }) => reports.find(r => r.reporterId === where.reporterId && where.status.in.includes(r.status)),
-      create: async ({ data }) => reports.push({ ...data, id: 11, status: 'PENDING' }),
+      create: async ({ data }) => { reports.push({ ...data, id: 11, status: 'PENDING' }); return reports.at(-1); },
       updateMany: async ({ where, data }) => {
         const report = reports.find(r => r.entityId === where.entityId && r.id === where.id && where.status.in.includes(r.status));
         if (report) Object.assign(report, data);
@@ -43,18 +47,19 @@ function fixture(t, status = 'AVAILABLE') {
     const res = { status: code => ({ json: () => code }) };
     return handler(req, res);
   };
-  return { call, product, reports, notifications };
+  return { call, product, reports, notifications, alerts };
 }
 
 const report = { reasonType: 'MISLEADING', note: '  Photo differs  ' };
 
 test('only a valid buyer report notifies the owner and the listing stays available', async t => {
-  const { call, product, reports, notifications } = fixture(t);
+  const { call, product, reports, notifications, alerts } = fixture(t);
   assert.equal(await call(submitReport, report, 3), 403);
   assert.equal(await call(submitReport, { reasonType: 'INVALID' }), 400);
   assert.equal(await call(submitReport, report), 201);
   assert.equal(await call(submitReport, report), 409);
   assert.equal(reports[0].description, 'Photo differs');
+  assert.deepEqual(alerts, [['ADMIN_PRODUCT_REPORT', 11]]);
   assert.equal(notifications.length, 1);
   assert.equal(notifications[0].recipientId, 3);
   assert.equal(notifications[0].referenceId, 5);

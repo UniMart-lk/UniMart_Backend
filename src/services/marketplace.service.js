@@ -1,3 +1,4 @@
+import { notifyAdmins } from './adminNotifications.service.js';
 import prisma from '../config/prisma.js';
 
 // Condition bidirectional mapping
@@ -380,6 +381,7 @@ class MarketplaceService {
       select: marketplaceProductSelect,
     });
 
+    await notifyAdmins('ADMIN_PRODUCT', newProduct.id, newProduct.title + ' (#' + newProduct.id + ')');
     return toDetailedProduct(newProduct);
   }
 

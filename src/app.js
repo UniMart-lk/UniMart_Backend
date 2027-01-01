@@ -1,3 +1,4 @@
+import supportRoutes from './routes/support.routes.js';
 import express from 'express';
 import cors from 'cors';
 import compression from 'compression';
@@ -39,6 +40,7 @@ app.use('/api/marketplace', marketplaceRoutes);
 app.use('/api/home', homeRoutes);
 app.use('/api/reviews', reviewRoutes);
 app.use('/api/bookings', bookingRoutes);
+app.use('/api/support', supportRoutes);
 app.use('/api/chat', chatRoutes);
 app.use('/api/notifications', notificationRoutes);
 
