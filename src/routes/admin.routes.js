@@ -1,3 +1,4 @@
+import { adminInbox, readAdminInbox } from '../services/adminNotifications.service.js';
 import { listMarketplaceReports, reviewReport } from '../controllers/marketplaceReports.controller.js';
 import {
   bulkDeleteAdminRentalListings,
@@ -17,6 +18,9 @@ const router = Router();
 
 // In development or demo, allow authenticated access or require ADMIN role
 const requireAdmin = [authenticate, authorize('ADMIN')];
+
+router.get('/notifications', requireAdmin, adminInbox);
+router.patch('/notifications/read-all', requireAdmin, readAdminInbox);
 
 router.get('/reviews', requireAdmin, reviewController.adminReviews);
 router.patch('/reviews/:id', requireAdmin, reviewController.adminReviews);

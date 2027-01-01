@@ -1,3 +1,4 @@
+import { notifyAdmins } from './adminNotifications.service.js';
 // Rental chat: messages between a renter and a rental provider about a rental booking request.
 // Uses the shared conversations/messages tables with itemType RENTAL and itemId = the rental booking id,
 // so every booking request has its own conversation. The marketplace chat (chat.service.js)
@@ -283,6 +284,7 @@ class RentalChatService {
       data: { reporterId: userId, reportedUserId, entityType: 'USER', entityId: reportedUserId, reasonType: choice.type, description },
       select: { id: true, status: true, createdAt: true },
     });
+    await notifyAdmins('ADMIN_CHAT_REPORT', report.id, 'User #' + reportedUserId + ' reported in rental chat (' + choice.label + ').');
     return { id: report.id, status: report.status, createdAt: report.createdAt.toISOString() };
   }
 

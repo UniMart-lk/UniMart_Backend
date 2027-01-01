@@ -1,3 +1,4 @@
+import { notifyAdmins } from './adminNotifications.service.js';
 import prisma from '../config/prisma.js';
 
 const WINDOW_MS = 60 * 60 * 1000;
@@ -26,7 +27,7 @@ class ReviewService {
         rating < 1 || rating > 5 || typeof comment !== 'string' || comment.length > 1000) {
       throw reviewError(400, 'Check your rating and comment.');
     }
-    return prisma.$transaction(async tx => {
+    const submitted = await prisma.$transaction(async tx => {
       const booking = await tx.rentalBooking.findFirst({
         where: { id: bookingId, userId, status: 'COMPLETED' },
         select: { updatedAt: true, rentalListingId: true, rentalListing: { select: {
@@ -54,6 +55,8 @@ class ReviewService {
       } });
       return review;
     }, { timeout: 20000 });
+    await notifyAdmins('ADMIN_RENTAL_REVIEW', submitted.id, rating + '/5 for rental #' + submitted.rentalListingId);
+    return submitted;
   }
 
   async listForAdmin({ type = 'MARKETPLACE', listingId, rating, status, page = '1' }) {
@@ -309,6 +312,7 @@ class ReviewService {
       return { review, overallRating, totalReviews, notification };
     });
 
+    await notifyAdmins('ADMIN_PRODUCT_REVIEW', result.review.id, result.review.rating + '/5 for product #' + numericProductId);
     return {
       review: {
         id: String(result.review.id),

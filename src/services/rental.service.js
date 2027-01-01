@@ -1,3 +1,4 @@
+import { notifyAdmins } from './adminNotifications.service.js';
 import prisma from '../config/prisma.js';
 
 // ---------- rental creation input rules (from prisma/schema.prisma) ----------
@@ -602,10 +603,12 @@ class RentalService {
       select: { id: true },
     });
     if (existing) throw new RentalConflictError('Your report is already awaiting review.');
-    return prisma.report.create({
+    const report = await prisma.report.create({
       data: { ...target, reportedUserId, reasonType: reason, description: note.trim() },
       select: { id: true, status: true },
     });
+    await notifyAdmins('ADMIN_RENTAL_REPORT', report.id, 'Rental #' + entityId + ' reported for ' + reason.toLowerCase() + '.');
+    return report;
   }
 
   /**
@@ -666,7 +669,7 @@ class RentalService {
    */
   async createRental(providerId, input) {
     // One interactive transaction: if any step throws, nothing written in it is kept
-    return prisma.$transaction(async (tx) => {
+    const rental = await prisma.$transaction(async (tx) => {
       const category = await findRentalCategory(tx, input.categoryId, input.itemType);
 
       const listing = await tx.rentalListing.create({
@@ -715,6 +718,8 @@ class RentalService {
 
       return toDetailItem(created);
     });
+    await notifyAdmins('ADMIN_RENTAL', rental.id, rental.title + ' (#' + rental.id + ')');
+    return rental;
   }
 
   /**

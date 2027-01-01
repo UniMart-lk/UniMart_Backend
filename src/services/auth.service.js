@@ -1,3 +1,4 @@
+import { notifyAdmins } from './adminNotifications.service.js';
 import { uploadEvidence, removeEvidence } from './verificationStorage.service.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
@@ -309,6 +310,9 @@ class AuthService {
     );
 
     const { passwordHash: _, ...userWithoutPassword } = createdUser;
+
+    await notifyAdmins(isProvider ? 'ADMIN_PROVIDER' : 'ADMIN_USER', createdUser.id,
+      (createdUser.userProfile?.fullName || 'Account') + ' registered (#' + createdUser.id + ').');
 
     // Send welcome email asynchronously (never blocks registration response)
     emailService

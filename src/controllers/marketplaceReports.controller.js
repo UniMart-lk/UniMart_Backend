@@ -1,3 +1,4 @@
+import { notifyAdmins } from '../services/adminNotifications.service.js';
 import prisma from '../config/prisma.js';
 
 const openReports = (entityId) => ({
@@ -58,7 +59,7 @@ async function changeReport(req, res, change) {
     return res.status(400).json({ message: 'Invalid product ID.' });
   }
   try {
-    const notification = await prisma.$transaction(async (tx) => {
+    const { notification, reportId } = await prisma.$transaction(async (tx) => {
       // Serialize duplicate submissions and decisions with sales and edits.
       await tx.$queryRaw`SELECT id FROM marketplace_products WHERE id = ${id} FOR UPDATE`;
       const product = await tx.marketplaceProduct.findUnique({
@@ -66,8 +67,8 @@ async function changeReport(req, res, change) {
         select: { id: true, title: true, status: true, buyerId: true, provider: { select: { userId: true } } },
       });
       if (!product) reject(404, 'Product not found.');
-      const { title, content } = await change(tx, product);
-      return tx.notification.create({
+      const { title, content, reportId } = await change(tx, product);
+      const notification = await tx.notification.create({
         data: {
           recipientId: product.provider.userId,
           type: 'SYSTEM',
@@ -77,7 +78,9 @@ async function changeReport(req, res, change) {
           content,
         },
       });
+      return { notification, reportId };
     });
+    if (reportId) await notifyAdmins('ADMIN_PRODUCT_REPORT', reportId, 'Product #' + id + ' reported for ' + req.body.reasonType.toLowerCase() + '.');
     req.app.get('io')?.to(`user:${notification.recipientId}`).emit('notification:new', notification);
     return res.status(req.method === 'POST' ? 201 : 200).json({ status: 'success' });
   } catch (error) {
@@ -104,13 +107,14 @@ export function submitReport(req, res) {
     if (await tx.report.findFirst({ where: { ...openReports(product.id), reporterId } })) {
       reject(409, 'Your report is already awaiting review.');
     }
-    await tx.report.create({
+    const report = await tx.report.create({
       data: {
         reporterId, reportedUserId, entityType: 'MARKETPLACE_LISTING', entityId: product.id,
         reasonType, description: note.trim(),
       },
     });
     return {
+      reportId: report.id,
       title: 'Product reported',
       content: isPurchase
         ? `The buyer reported "${product.title}" for ${reasonType.toLowerCase()}. An admin will review the report.`

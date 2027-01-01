@@ -61,6 +61,7 @@ async function call(method, path, userId, body) {
 const expectInvalid = (body, pattern) =>
   assert.throws(() => validateListingExtras(body, PROVIDER_USER, NOW), (error) => error instanceof RentalValidationError && pattern.test(error.message));
 
+const adminAlerts = [];
 before(async () => {
   for (const key of ['SUPABASE_URL', 'SUPABASE_STORAGE_BUCKET']) savedEnv[key] = process.env[key];
   process.env.SUPABASE_URL = 'https://storage-test.supabase.co';
@@ -74,12 +75,14 @@ before(async () => {
   originals = {
     userFindUnique: prisma.user.findUnique,
     transaction: prisma.$transaction,
+    execute: prisma.$executeRaw,
     terms: prisma.rentalListingTerms,
   };
   prisma.user.findUnique = async ({ where }) => {
     const u = users[where.id];
     return u ? { email: `u${u.id}@example.test`, passwordHash: 'x', userProfile: { fullName: 'P' }, ...u } : null;
   };
+  prisma.$executeRaw = async (...args) => adminAlerts.push(args.slice(-2));
   prisma.$transaction = async (run) => {
     const assets = [];
     const tx = {
@@ -147,12 +150,14 @@ after(async () => {
     else process.env[key] = value;
   }
   prisma.user.findUnique = originals.userFindUnique;
+  prisma.$executeRaw = originals.execute;
   prisma.$transaction = originals.transaction;
   prisma.rentalListingTerms = originals.terms;
   await new Promise((resolve) => server.close(resolve));
 });
 
 beforeEach(() => {
+  adminAlerts.length = 0;
   created = null;
   blackoutRows = [];
   terms = [];
@@ -229,6 +234,7 @@ describe('POST /api/rentals with Add Rental extras', () => {
       validBody({ images: [photo(), photo('b2.webp')], securityDeposit: 5000, availableFrom: '2027-01-01', availableUntil: '2027-01-31' })
     );
     assert.equal(res.status, 201, JSON.stringify(res.body));
+    assert.deepEqual(adminAlerts, [['ADMIN_RENTAL', 700]]);
     assert.deepEqual(created.images.create, [
       { imageUrl: photo(), isPrimary: true },
       { imageUrl: photo('b2.webp'), isPrimary: false },
