@@ -183,6 +183,8 @@ model User {
   reportsAgainst       Report[]         @relation("ReportedUser")
   resolvedReports      Report[]             @relation("AdminResolved")
   notifications        Notification[]
+  supportTickets SupportTicket[]
+  supportMessages SupportMessage[]
   purchasedProducts    MarketplaceProduct[] @relation("MarketplaceBuyer")
   favoriteProducts     MarketplaceFavorite[]
   favoriteRentals      RentalFavorite[]
@@ -684,4 +686,35 @@ model RentalListingTerms {
   rentalListing RentalListing @relation(fields: [rentalListingId], references: [id], onDelete: Cascade)
 
   @@map("rental_listing_terms")
+}
+
+model SupportTicket {
+  id Int @id @default(autoincrement())
+  userId Int @map("user_id")
+  category String @db.VarChar(50)
+  subject String @db.VarChar(120)
+  status String @default("OPEN") @db.VarChar(20)
+  screenshot Bytes? @db.MediumBlob
+  adminUnread Boolean @default(true) @map("admin_unread")
+  userUnread Boolean @default(false) @map("user_unread")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @default(now()) @updatedAt @map("updated_at")
+  user User @relation(fields:[userId], references:[id], onDelete:Cascade)
+  messages SupportMessage[]
+  @@index([userId,updatedAt])
+  @@index([adminUnread])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id Int @id @default(autoincrement())
+  ticketId Int @map("ticket_id")
+  senderId Int @map("sender_id")
+  fromAdmin Boolean @map("from_admin")
+  body String @db.Text
+  createdAt DateTime @default(now()) @map("created_at")
+  ticket SupportTicket @relation(fields:[ticketId], references:[id], onDelete:Cascade)
+  sender User @relation(fields:[senderId], references:[id], onDelete:Cascade)
+  @@index([ticketId,id])
+  @@map("support_messages")
 }

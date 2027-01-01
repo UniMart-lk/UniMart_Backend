@@ -1,6 +1,7 @@
 import prisma from '../config/prisma.js';
 
 const titles = {
+  ADMIN_SUPPORT: 'New support message',
   ADMIN_USER: 'New user account',
   ADMIN_PROVIDER: 'New provider account',
   ADMIN_PRODUCT: 'New marketplace product',

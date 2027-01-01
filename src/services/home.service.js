@@ -215,9 +215,9 @@ class HomeService {
       totalListings: (cat._count?.marketplaceProducts || 0) + (cat._count?.rentalListings || 0),
     }));
   }
-  async getUserSummary(userId) {
+  async getUserSummary(userId, authenticatedUser) {
     if (!userId) return null;
-    const user = await prisma.user.findUnique({
+    const user = authenticatedUser?.id === userId ? authenticatedUser : await prisma.user.findUnique({
       where: { id: userId },
       select: {
         id: true,
@@ -241,12 +241,10 @@ class HomeService {
       },
     });
     if (!user) return null;
-    const unreadNotifications = await prisma.notification.count({
-      where: { recipientId: userId, isRead: false },
-    });
-    const unreadMessages = await prisma.message.count({
-      where: { receiverId: userId, isRead: false },
-    });
+    const [unreadNotifications, unreadMessages] = await Promise.all([
+      prisma.notification.count({ where: { recipientId: userId, isRead: false } }),
+      prisma.message.count({ where: { receiverId: userId, isRead: false } }),
+    ]);
     const isProvider =
       user.role === 'PROVIDER' || user.role === 'ADMIN' || Boolean(user.providerProfile);
     const fullName = isProvider
@@ -257,8 +255,8 @@ class HomeService {
       id: user.id,
       email: user.email,
       role: user.role,
-      fullName: fullName || 'Kasun',
-      userType: user.userProfile?.userType || 'STUDENT',
+      fullName: fullName?.trim() || user.email?.split('@')[0] || null,
+      userType: user.userProfile?.userType ?? null,
       avatarUrl: user.userProfile?.profilePictureUrl || null,
       avatarThumbnailUrl: thumbnailUrl(user.userProfile?.profilePictureUrl, 'profiles'),
       isProvider,
@@ -280,8 +278,8 @@ class HomeService {
         this.getFeaturedMarketplace(limit),
         this.getFeaturedRentals(limit),
         this.getCategories(),
-        this.getUserSummary(userId),
-        this.getPlatformStats(),
+        this.getUserSummary(userId, options.authenticatedUser),
+        options.includeStats === false ? undefined : this.getPlatformStats(),
       ]);
 
     return {
