@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+import { OAuth2Client } from 'google-auth-library';
 import { notifyAdmins } from './adminNotifications.service.js';
 import { uploadEvidence, removeEvidence } from './verificationStorage.service.js';
 import bcrypt from 'bcryptjs';
@@ -88,6 +90,158 @@ class AuthService {
     return {
       token,
       user: userWithoutPassword,
+    };
+  }
+
+  /**
+   * Authenticate or register a user using a verified Google ID token
+   * @param {{ idToken: string, role?: string, providerType?: string }} params
+   */
+  async googleLogin({ idToken, role = 'USER', providerType = null }) {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    if (!clientId) {
+      const error = new Error('Google Sign-In is not configured on the server.');
+      error.statusCode = 500;
+      throw error;
+    }
+
+    let payload;
+    try {
+      const client = new OAuth2Client(clientId);
+      const ticket = await client.verifyIdToken({
+        idToken,
+        audience: clientId,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      const error = new Error('Invalid or expired Google sign-in token.');
+      error.statusCode = 401;
+      throw error;
+    }
+
+    const email = payload?.email?.trim().toLowerCase();
+    if (!email || !payload?.email_verified) {
+      const error = new Error('Google account email is missing or not verified.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const googleName = (payload?.name || email.split('@')[0]).trim();
+    const googlePicture = payload?.picture || null;
+
+    let user = await prisma.user.findUnique({
+      where: { email },
+      include: {
+        userProfile: true,
+        providerProfile: true,
+      },
+    });
+
+    let isNewUser = false;
+
+    if (user) {
+      if (user.role === 'ADMIN') {
+        const error = new Error('Admin accounts must sign in through the Admin Panel.');
+        error.statusCode = 403;
+        throw error;
+      }
+      if (user.status === 'SUSPENDED') {
+        const error = new Error('Your account has been suspended. Please contact support.');
+        error.statusCode = 403;
+        throw error;
+      }
+      if (user.status === 'DEACTIVATED') {
+        const error = new Error('This account has been deactivated.');
+        error.statusCode = 403;
+        throw error;
+      }
+
+      if (!user.emailVerified) {
+        user = await prisma.user.update({
+          where: { id: user.id },
+          data: { emailVerified: true },
+          include: { userProfile: true, providerProfile: true },
+        });
+      }
+    } else {
+      isNewUser = true;
+      const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+      const isProvider = role === 'PROVIDER' || role === 'provider';
+      const isUniEmail = /\.(ac\.lk|edu\.lk)$/i.test(email) || /\.edu$/i.test(email);
+
+      if (isProvider) {
+        const normalizedProvType = String(providerType || '').trim().toLowerCase();
+        const isStudent = normalizedProvType.includes('student') || (!providerType && isUniEmail);
+        const actualProviderType = isStudent ? 'STUDENT_PROVIDER' : 'EXTERNAL_PROVIDER';
+        const actualUserType = isStudent ? 'STUDENT' : 'EXTERNAL';
+
+        user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: randomPasswordHash,
+            role: 'PROVIDER',
+            status: 'ACTIVE',
+            emailVerified: true,
+            userProfile: {
+              create: {
+                fullName: googleName,
+                profilePictureUrl: googlePicture,
+                userType: actualUserType,
+                universityEmail: isStudent ? email : null,
+                isCompleted: false,
+              },
+            },
+            providerProfile: {
+              create: {
+                providerType: actualProviderType,
+                displayName: googleName,
+                verificationStatus: 'PENDING',
+              },
+            },
+          },
+          include: { userProfile: true, providerProfile: true },
+        });
+      } else {
+        const buyerType = isUniEmail ? 'STUDENT' : 'EXTERNAL';
+        user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: randomPasswordHash,
+            role: 'USER',
+            status: 'ACTIVE',
+            emailVerified: true,
+            userProfile: {
+              create: {
+                fullName: googleName,
+                profilePictureUrl: googlePicture,
+                userType: buyerType,
+                universityEmail: isUniEmail ? email : null,
+                isCompleted: false,
+              },
+            },
+          },
+          include: { userProfile: true, providerProfile: true },
+        });
+      }
+    }
+
+    const jwtSecret = process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+    const expiresIn = process.env.JWT_EXPIRES_IN || '7d';
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+      },
+      jwtSecret,
+      { expiresIn }
+    );
+
+    const { passwordHash, ...userWithoutPassword } = user;
+    return {
+      token,
+      user: userWithoutPassword,
+      isNewUser,
     };
   }
 
@@ -328,6 +482,158 @@ class AuthService {
     return {
       token,
       user: userWithoutPassword,
+    };
+  }
+
+  /**
+   * Authenticate or register a user using a verified Google ID token
+   * @param {{ idToken: string, role?: string, providerType?: string }} params
+   */
+  async googleLogin({ idToken, role = 'USER', providerType = null }) {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    if (!clientId) {
+      const error = new Error('Google Sign-In is not configured on the server.');
+      error.statusCode = 500;
+      throw error;
+    }
+
+    let payload;
+    try {
+      const client = new OAuth2Client(clientId);
+      const ticket = await client.verifyIdToken({
+        idToken,
+        audience: clientId,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      const error = new Error('Invalid or expired Google sign-in token.');
+      error.statusCode = 401;
+      throw error;
+    }
+
+    const email = payload?.email?.trim().toLowerCase();
+    if (!email || !payload?.email_verified) {
+      const error = new Error('Google account email is missing or not verified.');
+      error.statusCode = 400;
+      throw error;
+    }
+
+    const googleName = (payload?.name || email.split('@')[0]).trim();
+    const googlePicture = payload?.picture || null;
+
+    let user = await prisma.user.findUnique({
+      where: { email },
+      include: {
+        userProfile: true,
+        providerProfile: true,
+      },
+    });
+
+    let isNewUser = false;
+
+    if (user) {
+      if (user.role === 'ADMIN') {
+        const error = new Error('Admin accounts must sign in through the Admin Panel.');
+        error.statusCode = 403;
+        throw error;
+      }
+      if (user.status === 'SUSPENDED') {
+        const error = new Error('Your account has been suspended. Please contact support.');
+        error.statusCode = 403;
+        throw error;
+      }
+      if (user.status === 'DEACTIVATED') {
+        const error = new Error('This account has been deactivated.');
+        error.statusCode = 403;
+        throw error;
+      }
+
+      if (!user.emailVerified) {
+        user = await prisma.user.update({
+          where: { id: user.id },
+          data: { emailVerified: true },
+          include: { userProfile: true, providerProfile: true },
+        });
+      }
+    } else {
+      isNewUser = true;
+      const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+      const isProvider = role === 'PROVIDER' || role === 'provider';
+      const isUniEmail = /\.(ac\.lk|edu\.lk)$/i.test(email) || /\.edu$/i.test(email);
+
+      if (isProvider) {
+        const normalizedProvType = String(providerType || '').trim().toLowerCase();
+        const isStudent = normalizedProvType.includes('student') || (!providerType && isUniEmail);
+        const actualProviderType = isStudent ? 'STUDENT_PROVIDER' : 'EXTERNAL_PROVIDER';
+        const actualUserType = isStudent ? 'STUDENT' : 'EXTERNAL';
+
+        user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: randomPasswordHash,
+            role: 'PROVIDER',
+            status: 'ACTIVE',
+            emailVerified: true,
+            userProfile: {
+              create: {
+                fullName: googleName,
+                profilePictureUrl: googlePicture,
+                userType: actualUserType,
+                universityEmail: isStudent ? email : null,
+                isCompleted: false,
+              },
+            },
+            providerProfile: {
+              create: {
+                providerType: actualProviderType,
+                displayName: googleName,
+                verificationStatus: 'PENDING',
+              },
+            },
+          },
+          include: { userProfile: true, providerProfile: true },
+        });
+      } else {
+        const buyerType = isUniEmail ? 'STUDENT' : 'EXTERNAL';
+        user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: randomPasswordHash,
+            role: 'USER',
+            status: 'ACTIVE',
+            emailVerified: true,
+            userProfile: {
+              create: {
+                fullName: googleName,
+                profilePictureUrl: googlePicture,
+                userType: buyerType,
+                universityEmail: isUniEmail ? email : null,
+                isCompleted: false,
+              },
+            },
+          },
+          include: { userProfile: true, providerProfile: true },
+        });
+      }
+    }
+
+    const jwtSecret = process.env.JWT_SECRET || 'unimart_default_jwt_secret';
+    const expiresIn = process.env.JWT_EXPIRES_IN || '7d';
+    const token = jwt.sign(
+      {
+        id: user.id,
+        email: user.email,
+        role: user.role,
+      },
+      jwtSecret,
+      { expiresIn }
+    );
+
+    const { passwordHash, ...userWithoutPassword } = user;
+    return {
+      token,
+      user: userWithoutPassword,
+      isNewUser,
     };
   }
 

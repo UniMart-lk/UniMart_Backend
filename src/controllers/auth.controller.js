@@ -47,6 +47,37 @@ class AuthController {
   }
 
   /**
+   * Handle Google OAuth Sign-In / Sign-Up
+   * POST /api/auth/google
+   */
+  async googleLogin(req, res) {
+    try {
+      const { idToken, role, providerType } = req.body || {};
+
+      if (!idToken || typeof idToken !== 'string') {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Google idToken is required.',
+        });
+      }
+
+      const result = await authService.googleLogin({ idToken, role, providerType });
+
+      return res.status(200).json({
+        status: 'success',
+        message: result.isNewUser ? 'Account created with Google' : 'Google login successful',
+        data: result,
+      });
+    } catch (error) {
+      const statusCode = error.statusCode || 500;
+      return res.status(statusCode).json({
+        status: 'error',
+        message: error.message || 'Internal server error during Google Sign-In',
+      });
+    }
+  }
+
+  /**
    * Handle admin-only login request for the UniMart Admin Panel
    * POST /api/auth/admin/login
    */

@@ -1,3 +1,4 @@
+import bcrypt from 'bcryptjs';
 import { deleteAccounts } from '../services/accountDeletion.service.js';
 import prisma from '../config/prisma.js';
 import { evidenceLink } from '../services/verificationStorage.service.js';
@@ -1614,6 +1615,242 @@ class AdminController {
       return res.status(500).json({
         status: 'error',
         message: error.message || 'Failed to update alert thresholds.',
+      });
+    }
+  }
+
+  /**
+   * List all Admin accounts
+   * GET /api/admin/admins
+   */
+  async getAdmins(req, res) {
+    try {
+      const admins = await prisma.user.findMany({
+        where: { role: 'ADMIN' },
+        select: {
+          id: true,
+          email: true,
+          contactNumber: true,
+          status: true,
+          emailVerified: true,
+          createdAt: true,
+          userProfile: {
+            select: {
+              fullName: true,
+              contactNumber: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      return res.status(200).json({
+        status: 'success',
+        data: {
+          admins: admins.map((a) => ({
+            id: a.id,
+            email: a.email,
+            fullName: a.userProfile?.fullName || 'UniMart Admin',
+            contactNumber: a.contactNumber || a.userProfile?.contactNumber || '',
+            status: a.status,
+            createdAt: a.createdAt,
+            isCurrent: a.id === req.user?.id,
+          })),
+        },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to fetch admin accounts.',
+      });
+    }
+  }
+
+  /**
+   * Create a new Admin account in the database
+   * POST /api/admin/admins
+   */
+  async createAdmin(req, res) {
+    try {
+      const { fullName, email, password, contactNumber } = req.body || {};
+
+      const cleanName = typeof fullName === 'string' ? fullName.trim() : '';
+      const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+      const cleanContact = typeof contactNumber === 'string' ? contactNumber.trim() : '';
+
+      if (!cleanName || cleanName.length < 2) {
+        return res.status(400).json({ status: 'error', message: 'Full name is required (at least 2 characters).' });
+      }
+      if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        return res.status(400).json({ status: 'error', message: 'A valid email address is required.' });
+      }
+      if (!password || typeof password !== 'string' || password.length < 8) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Password must be at least 8 characters long.',
+        });
+      }
+
+      const existing = await prisma.user.findUnique({ where: { email: cleanEmail }, select: { id: true } });
+      if (existing) {
+        return res.status(409).json({ status: 'error', message: 'An account with this email already exists.' });
+      }
+
+      const passwordHash = await bcrypt.hash(password, 10);
+
+      const created = await prisma.user.create({
+        data: {
+          email: cleanEmail,
+          passwordHash,
+          contactNumber: cleanContact || null,
+          role: 'ADMIN',
+          status: 'ACTIVE',
+          emailVerified: true,
+          userProfile: {
+            create: {
+              fullName: cleanName,
+              contactNumber: cleanContact || null,
+              userType: 'EXTERNAL',
+              isCompleted: true,
+            },
+          },
+        },
+        select: {
+          id: true,
+          email: true,
+          contactNumber: true,
+          status: true,
+          createdAt: true,
+          userProfile: { select: { fullName: true } },
+        },
+      });
+
+      return res.status(201).json({
+        status: 'success',
+        message: 'New admin account created successfully.',
+        data: {
+          admin: {
+            id: created.id,
+            email: created.email,
+            fullName: created.userProfile?.fullName || cleanName,
+            contactNumber: created.contactNumber || '',
+            status: created.status,
+            createdAt: created.createdAt,
+            isCurrent: false,
+          },
+        },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to create admin account.',
+      });
+    }
+  }
+
+  /**
+   * Update the currently signed-in admin's profile details in the database
+   * PUT /api/admin/profile
+   */
+  async updateAdminProfile(req, res) {
+    try {
+      const adminId = req.user?.id;
+      const { fullName, contactNumber } = req.body || {};
+
+      const cleanName = typeof fullName === 'string' ? fullName.trim() : '';
+      const cleanContact = typeof contactNumber === 'string' ? contactNumber.trim() : '';
+
+      if (!cleanName || cleanName.length < 2) {
+        return res.status(400).json({ status: 'error', message: 'Full name is required (at least 2 characters).' });
+      }
+
+      const updated = await prisma.user.update({
+        where: { id: adminId },
+        data: {
+          contactNumber: cleanContact || null,
+          emailVerified: true,
+          userProfile: {
+            upsert: {
+              create: {
+                fullName: cleanName,
+                contactNumber: cleanContact || null,
+                userType: 'EXTERNAL',
+                isCompleted: true,
+              },
+              update: {
+                fullName: cleanName,
+                contactNumber: cleanContact || null,
+                isCompleted: true,
+              },
+            },
+          },
+        },
+        include: {
+          userProfile: true,
+          providerProfile: true,
+        },
+      });
+
+      const { passwordHash, ...safeUser } = updated;
+      return res.status(200).json({
+        status: 'success',
+        message: 'Admin profile saved to database.',
+        data: { user: safeUser },
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to update admin profile.',
+      });
+    }
+  }
+
+  /**
+   * Change the currently signed-in admin's password
+   * PATCH /api/admin/profile/password
+   */
+  async changeAdminPassword(req, res) {
+    try {
+      const adminId = req.user?.id;
+      const { currentPassword, newPassword } = req.body || {};
+
+      if (!currentPassword || !newPassword) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'Current password and new password are required.',
+        });
+      }
+      if (typeof newPassword !== 'string' || newPassword.length < 8) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'New password must be at least 8 characters long.',
+        });
+      }
+
+      const user = await prisma.user.findUnique({ where: { id: adminId } });
+      if (!user || user.role !== 'ADMIN') {
+        return res.status(404).json({ status: 'error', message: 'Admin account not found.' });
+      }
+
+      const valid = await bcrypt.compare(currentPassword, user.passwordHash);
+      if (!valid) {
+        return res.status(400).json({ status: 'error', message: 'Current password is incorrect.' });
+      }
+
+      const passwordHash = await bcrypt.hash(newPassword, 10);
+      await prisma.user.update({
+        where: { id: adminId },
+        data: { passwordHash },
+      });
+
+      return res.status(200).json({
+        status: 'success',
+        message: 'Admin password updated successfully.',
+      });
+    } catch (error) {
+      return res.status(500).json({
+        status: 'error',
+        message: error.message || 'Failed to change password.',
       });
     }
   }
