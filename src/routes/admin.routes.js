@@ -66,6 +66,12 @@ router.get('/users/:id', requireAdmin, (req, res) => adminController.getUserById
 router.patch('/users/:id/status', requireAdmin, (req, res) => adminController.updateUserStatus(req, res));
 router.delete('/users/:id', requireAdmin, (req, res) => adminController.deleteUser(req, res));
 
+// Admin team & own profile management
+router.get('/admins', requireAdmin, (req, res) => adminController.getAdmins(req, res));
+router.post('/admins', requireAdmin, (req, res) => adminController.createAdmin(req, res));
+router.put('/profile', requireAdmin, (req, res) => adminController.updateAdminProfile(req, res));
+router.patch('/profile/password', requireAdmin, (req, res) => adminController.changeAdminPassword(req, res));
+
 // Analytics summary & System Monitor
 router.get('/analytics/dashboard', requireAdmin, dashboard);
 router.get('/analytics/dashboard/:kind', requireAdmin, dashboardDetails);
