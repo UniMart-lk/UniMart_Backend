@@ -22,6 +22,15 @@ import {
 
 const app = express();
 
+// Root route
+app.get('/', (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'Welcome to UniMart Backend API',
+    status: 'Server is running',
+  });
+});
+
 // Gzip responses larger than 1 KB (UNI-307 backend optimization)
 app.use(compression());
 app.use(cors());
